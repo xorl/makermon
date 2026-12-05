@@ -78,8 +78,8 @@ Pick one under Config → Appearance: Matrix (default), Amber CRT, Dracula, Nord
 
 `.github/workflows/release.yml` builds the installers on GitHub, so nothing is uploaded by hand:
 
-1. Bump `version` in `src-tauri/tauri.conf.json` and commit.
-2. `git tag v0.2.0 && git push origin main v0.2.0` (the tag must match the version, or the build stops).
+1. Bump `version` in `src-tauri/tauri.conf.json`, then commit and push to `main`.
+2. Actions → **release** → **Run workflow** (on `main`). tauri-action creates the `vX.Y.Z` tag.
 3. When both builds finish, a **draft** release appears with the macOS `.dmg` (Apple Silicon only) and the Windows `.msi` / `-setup.exe`. Try them, then click Publish.
 
-You can also start it from the Actions tab (**Run workflow**). The builds are unsigned: on macOS go to Privacy & Security → **Open Anyway**; on Windows choose SmartScreen → More info → **Run anyway**.
+Builds are cached as much as possible: Rust build output, node_modules, and the Windows installer tools. The release runs from `main` and not from a tag push because a new tag can't read the previous release's cache. Caches unused for 7 days are deleted, so the first release after a break is a full build. The builds are unsigned: on macOS go to Privacy & Security → **Open Anyway**; on Windows choose SmartScreen → More info → **Run anyway**.

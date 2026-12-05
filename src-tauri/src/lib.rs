@@ -1,6 +1,7 @@
 mod codes;
 mod discover;
 mod printers;
+mod tray;
 
 use std::{
     collections::HashMap,
@@ -33,6 +34,11 @@ impl Device {
             Self::Bambu { id, .. } | Self::Moonraker { id, .. } | Self::Grbl { id, .. } => id,
         }
     }
+    fn name(&self) -> &str {
+        match self {
+            Self::Bambu { name, .. } | Self::Moonraker { name, .. } | Self::Grbl { name, .. } => name,
+        }
+    }
 }
 
 /// How to send commands to a running monitor. Moonraker needs none: it's plain HTTP.
@@ -49,6 +55,8 @@ struct Mon {
     cams: Mutex<HashMap<String, JoinHandle<()>>>,
     ctl: Mutex<HashMap<String, Ctl>>,
     settings: Mutex<Settings>,
+    /// Last text shown in the tray menu, to skip rebuilding it when nothing visible changed.
+    tray_key: Mutex<String>,
     http: reqwest::Client,
 }
 
@@ -60,12 +68,14 @@ struct Settings {
     notify: bool,
     /// Also post job alerts to the Discord webhook (when one is stored). Only applies while `notify` is on.
     discord: bool,
+    /// Menu-bar/tray icon. On macOS it also hides the Dock icon; closing the window keeps the app running.
+    tray: bool,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, milestones: vec![100] }
+        Self { notify: true, discord: true, tray: false, milestones: vec![100] }
     }
 }
 
@@ -134,6 +144,7 @@ fn start(app: &AppHandle, d: Device) {
 fn on_status(app: &AppHandle, new: Status) {
     let prev = app.state::<Mon>().statuses.lock().unwrap().insert(new.id.clone(), new.clone());
     let _ = app.emit("status", &new);
+    tray::refresh(app);
     let Settings { notify: on, milestones: marks, .. } = app.state::<Mon>().settings.lock().unwrap().clone();
     if !on {
         return;
@@ -220,6 +231,7 @@ fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Res
     app.state::<Mon>().devices.lock().unwrap().push(device.clone());
     save(&app)?;
     start(&app, device.clone());
+    tray::refresh(&app);
     Ok(device)
 }
 
@@ -235,6 +247,7 @@ fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
     mon.ctl.lock().unwrap().remove(&id);
     mon.devices.lock().unwrap().retain(|d| d.id() != id);
     save(&app)?;
+    tray::refresh(&app);
     set_secret(&device_key(&id), None)
 }
 
@@ -340,7 +353,11 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     let path = settings_path(&app)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
-    *app.state::<Mon>().settings.lock().unwrap() = settings;
+    let tray = settings.tray;
+    let was = std::mem::replace(&mut *app.state::<Mon>().settings.lock().unwrap(), settings).tray;
+    if was != tray {
+        tray::apply(&app, tray);
+    }
     Ok(())
 }
 
@@ -380,7 +397,17 @@ pub fn run() {
                 start(&h, d.clone());
             }
             *h.state::<Mon>().devices.lock().unwrap() = devices;
+            tray::create(&h)?;
             Ok(())
+        })
+        .on_window_event(|w, e| {
+            // With the tray on, the close button hides the window; Quit lives in the tray menu.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                if w.state::<Mon>().settings.lock().unwrap().tray {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,

@@ -38,6 +38,7 @@
   let milestones = $state<number[]>([100]);
   let notifyOn = $state(true);
   let discordOn = $state(true);
+  let trayOn = $state(false);
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
   let extraMark = $state<number | null>(null);
@@ -69,11 +70,15 @@
     invoke<Device[]>('list_devices').then((d) => (devices = d));
     invoke<Status[]>('statuses').then((s) => s.forEach((x) => (status[x.id] = x)));
     invoke<boolean>('discord_configured').then((v) => (discordSet = v));
-    invoke<{ notify: boolean; discord: boolean; milestones: number[] }>('get_settings').then((s) => {
-      milestones = s.milestones; notifyOn = s.notify; discordOn = s.discord;
+    invoke<{ notify: boolean; discord: boolean; tray: boolean; milestones: number[] }>('get_settings').then((s) => {
+      milestones = s.milestones; notifyOn = s.notify; discordOn = s.discord; trayOn = s.tray;
       alertMode = !s.notify ? 'off' : s.milestones.join() === '100' ? 'finish' : 'custom';
     });
     const unlisten = [
+      listen<string>('open_device', (e) => {
+        const d = devices.find((x) => x.id === e.payload);
+        if (d) { tab = 'dash'; open(d); }
+      }),
       listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
       listen<{ id: string; error: string }>('camera_error', (e) => {
         msg = `camera: ${e.payload.error}`;
@@ -204,10 +209,10 @@
     } catch (e) { fail(e); }
   }
 
-  async function saveSettings(notify: boolean, next: number[], discord = discordOn) {
+  async function saveSettings(notify: boolean, next: number[], discord = discordOn, tray = trayOn) {
     try {
-      await invoke('set_settings', { settings: { notify, discord, milestones: next } });
-      notifyOn = notify; discordOn = discord; milestones = [...new Set(next)].sort((a, b) => a - b);
+      await invoke('set_settings', { settings: { notify, discord, tray, milestones: next } });
+      notifyOn = notify; discordOn = discord; trayOn = tray; milestones = [...new Set(next)].sort((a, b) => a - b);
     } catch (e) { fail(e); }
   }
   const setMilestones = (next: number[]) => saveSettings(notifyOn, next);
@@ -579,6 +584,8 @@
 
       <section class="panel">
         <h2>// appearance</h2>
+        <label class="row"><span><input type="checkbox" checked={trayOn} onchange={() => saveSettings(notifyOn, milestones, discordOn, !trayOn)} /> tray icon</span>
+          <span class="dim">device status in the menu bar / system tray. Hides the Dock icon on macOS; closing the window keeps MakerMon running (quit from the tray).</span></label>
         <div class="themes" role="radiogroup" aria-label="Theme">
           {#each THEMES as [id, name]}
             <!-- each swatch renders in its own theme's variables -->

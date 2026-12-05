@@ -25,6 +25,15 @@ Desktop alerts use the OS notification centre: Notification Center on macOS, toa
 
 Discord is an optional extra on top: once a webhook is saved, tick **post alerts to discord** to send the same alerts there too. It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it.
 
+## Tray icon
+
+Config → Appearance → **tray icon**. It lists each device with its state, % and time left, plus Show and Quit. Click a device to open its controls.
+
+- **macOS:** the icon sits in the menu bar, with the % of running prints next to it, and the Dock icon goes away.
+- **Windows:** the icon sits in the system tray. Hovering shows the summary. Left-click opens MakerMon and right-click opens the menu. New tray icons may land in the overflow (^) area; drag it onto the taskbar to keep it visible.
+
+With the tray on, the window's close button only hides MakerMon, so it keeps watching and notifying. Use **Quit** in the tray to exit. Turning the tray off brings the window back.
+
 ## Controls (click a device on the dashboard)
 
 - **Job:** pause / resume / stop (stop asks for a second click). Klipper also has E-STOP.
@@ -64,3 +73,13 @@ Pick one under Config → Appearance: Matrix (default), Amber CRT, Dracula, Nord
 
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
 - Secrets (Bambu access codes, Moonraker API keys, the Discord webhook URL) are kept in the OS credential store: macOS Keychain or Windows Credential Manager, under the service name `makermon`.
+
+## Releases (GitHub Actions)
+
+`.github/workflows/release.yml` builds the installers on GitHub, so nothing is uploaded by hand:
+
+1. Bump `version` in `src-tauri/tauri.conf.json` and commit.
+2. `git tag v0.2.0 && git push origin main v0.2.0` (the tag must match the version, or the build stops).
+3. When both builds finish, a **draft** release appears with the macOS `.dmg` (Apple Silicon only) and the Windows `.msi` / `-setup.exe`. Try them, then click Publish.
+
+You can also start it from the Actions tab (**Run workflow**). The builds are unsigned: on macOS go to Privacy & Security → **Open Anyway**; on Windows choose SmartScreen → More info → **Run anyway**.

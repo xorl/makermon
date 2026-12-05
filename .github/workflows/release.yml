@@ -1,0 +1,76 @@
+# Builds macOS (.dmg, Apple Silicon only, no Intel) and Windows (.msi + setup .exe) installers
+# and attaches them to a DRAFT GitHub release. Publish the draft by hand once you've tried it.
+#
+# Free tier: standard GitHub-hosted runners only, runs only on a version tag or a manual click
+# (never on every push). Private repos get 2,000 min/month on the Free plan; macOS minutes count 10x and Windows 2x,
+# so one release costs roughly 120-180 billed minutes.
+# No Rust cache: GitHub evicts caches unused for 7 days, so with rare releases it would almost never hit
+# and saving it would only add billed minutes. Installers go on the release, not into Actions artifact storage.
+# Public repos: standard runners are free and unmetered.
+#
+# Release: bump "version" in src-tauri/tauri.conf.json, commit, then
+#   git tag v0.2.0 && git push origin v0.2.0
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the draft release and upload installers
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target aarch64-apple-darwin
+            targets: aarch64-apple-darwin
+          - os: windows-latest
+            args: ''
+            targets: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45 # cap on billed minutes if something hangs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches app version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          [ "$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME but tauri.conf.json says $v"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      # aws-lc-rs (TLS for the Bambu connection) assembles with NASM on Windows.
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: MakerMon v__VERSION__
+          releaseBody: |
+            **macOS:** download the .dmg and drag MakerMon to Applications. The app isn't notarized, so the first launch is blocked: open System Settings → Privacy & Security and click **Open Anyway**.
+            **Windows:** run the `-setup.exe` (or the .msi). SmartScreen may warn about an unknown publisher: click **More info → Run anyway**.
+          releaseDraft: true
+          args: ${{ matrix.args }}

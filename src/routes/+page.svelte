@@ -1,0 +1,706 @@
+<script lang="ts">
+  import '../app.css';
+  import { invoke, Channel } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
+  import { onMount } from 'svelte';
+
+  type Kind = 'bambu' | 'moonraker' | 'grbl';
+  type Device = {
+    kind: Kind; id: string; name: string; host?: string; serial?: string; url?: string;
+    port?: number; udp?: boolean; camera_url?: string | null;
+  };
+  type Status = {
+    id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
+    remaining_min?: number; layer?: string; nozzle?: number; bed?: number; error?: string;
+    pos?: string; feed?: number; spindle?: number;
+  };
+  type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
+  type Form = { kind: Kind; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
+
+  const THEMES = [
+    ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
+    ['gruvbox', 'Gruvbox'], ['catppuccin', 'Catppuccin Mocha'], ['tokyonight', 'Tokyo Night'], ['solarized', 'Solarized Dark'],
+  ];
+  const THUMB_EVERY = 20_000; // ms between dashboard thumbnail grabs
+
+  let tab = $state<'dash' | 'config'>('dash');
+  let theme = $state(document.documentElement.dataset.theme || 'matrix');
+  let devices = $state<Device[]>([]);
+  let status = $state<Record<string, Status>>({});
+  let thumbs = $state<Record<string, string>>({}); // id -> blob URL of last snapshot
+  let cams = $state<Record<string, string>>({}); // id -> blob URL of live frame
+  let form = $state<Form>(blankForm());
+  let found = $state<Found[] | null>(null);
+  let scanning = $state(false);
+  let confirming = $state<string | null>(null);
+  let discordSet = $state(false);
+  let discordUrl = $state('');
+  let milestones = $state<number[]>([100]);
+  let notifyOn = $state(true);
+  let discordOn = $state(true);
+  // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
+  let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
+  let extraMark = $state<number | null>(null);
+  const marks = $derived([...new Set([25, 50, 75, 100, ...milestones])].sort((a, b) => a - b));
+  let msg = $state('');
+  let rain: HTMLCanvasElement;
+  // drilldown
+  let selected = $state<string | null>(null);
+  let step = $state(10);
+  let feed = $state(3000);
+  let nozzleT = $state<number | null>(null);
+  let bedT = $state<number | null>(null);
+  let speedPct = $state(100);
+  let gline = $state('');
+  let log = $state<{ text: string; ok: boolean }[]>([]);
+  const sel = $derived(devices.find((d) => d.id === selected));
+  const PRESETS: [string, number, number][] = [['PLA', 210, 60], ['PETG', 240, 80], ['ABS', 255, 100], ['off', 0, 0]];
+
+  const fail = (e: unknown) => (msg = String(e));
+  const running = $derived(Object.values(status).filter((s) => s.online && s.state === 'printing').length);
+  const alerts = $derived(Object.values(status).filter((s) => ['failed', 'alarm', 'paused'].includes(s.state) || (!s.online && s.state)).length);
+
+  $effect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('theme', theme);
+  });
+
+  onMount(() => {
+    invoke<Device[]>('list_devices').then((d) => (devices = d));
+    invoke<Status[]>('statuses').then((s) => s.forEach((x) => (status[x.id] = x)));
+    invoke<boolean>('discord_configured').then((v) => (discordSet = v));
+    invoke<{ notify: boolean; discord: boolean; milestones: number[] }>('get_settings').then((s) => {
+      milestones = s.milestones; notifyOn = s.notify; discordOn = s.discord;
+      alertMode = !s.notify ? 'off' : s.milestones.join() === '100' ? 'finish' : 'custom';
+    });
+    const unlisten = [
+      listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
+      listen<{ id: string; error: string }>('camera_error', (e) => {
+        msg = `camera: ${e.payload.error}`;
+        stopCam(e.payload.id);
+      }),
+    ];
+    const first = setTimeout(refreshThumbs, 3000);
+    const every = setInterval(refreshThumbs, THUMB_EVERY);
+    const stopRain = startRain();
+    return () => {
+      unlisten.forEach((p) => p.then((f) => f()));
+      clearTimeout(first); clearInterval(every); stopRain();
+    };
+  });
+
+  // ---------- cameras ----------
+
+  const hasCamera = (d: Device) => d.kind !== 'grbl' || !!d.camera_url;
+  const blobUrl = (buf: ArrayBuffer) => URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+  function swap(map: Record<string, string>, id: string, url: string) {
+    if (map[id]) URL.revokeObjectURL(map[id]);
+    map[id] = url;
+  }
+
+  async function refreshThumbs() {
+    // One at a time, skipping offline machines and ones already showing live video (the P1S allows one camera client).
+    for (const d of devices) {
+      if (!hasCamera(d) || !status[d.id]?.online || d.id in cams) continue;
+      try { swap(thumbs, d.id, blobUrl(await invoke<ArrayBuffer>('snapshot', { id: d.id }))); } catch { /* keep last thumb / fallback icon */ }
+    }
+  }
+
+  function startCam(id: string) {
+    const ch = new Channel<ArrayBuffer>();
+    ch.onmessage = (buf) => { if (id in cams) swap(cams, id, blobUrl(buf)); };
+    cams[id] = '';
+    invoke('camera_start', { id, frames: ch }).catch(fail);
+  }
+
+  function stopCam(id: string) {
+    if (!(id in cams)) return;
+    invoke('camera_stop', { id });
+    if (cams[id]) { swap(thumbs, id, cams[id]); } // last live frame becomes the thumbnail
+    delete cams[id];
+  }
+
+  // ---------- drilldown / control ----------
+
+  function open(d: Device) {
+    selected = d.id; log = []; confirming = null;
+    feed = d.kind === 'grbl' ? 1000 : 3000;
+    if (hasCamera(d)) startCam(d.id);
+  }
+  function close() {
+    if (selected) stopCam(selected);
+    selected = null;
+  }
+  async function ctl(action: { action: string; [k: string]: unknown }, text: string) {
+    try {
+      await invoke('control', { id: selected, action });
+      log = [{ text: `> ${text}`, ok: true }, ...log].slice(0, 40);
+    } catch (e) {
+      log = [{ text: `! ${text}: ${e}`, ok: false }, ...log].slice(0, 40);
+    }
+  }
+  const jog = (axis: string, sign: number) => ctl({ action: 'jog', axis, dist: sign * step, feed }, `jog ${axis}${sign > 0 ? '+' : '-'}${step} F${feed}`);
+  const temp = (bed: boolean, target: number) => ctl({ action: 'temp', bed, target }, `${bed ? 'bed' : 'nozzle'} → ${target}°`);
+  const override = (spindle: boolean, delta: number) => ctl({ action: 'override', spindle, delta }, `${spindle ? 'spindle' : 'feed'} override ${delta ? (delta > 0 ? '+' : '') + delta + '%' : 'reset'}`);
+  function confirmThen(key: string, fn: () => void) {
+    if (confirming !== key) return (confirming = key);
+    confirming = null;
+    fn();
+  }
+  function sendLine(e: Event) {
+    e.preventDefault();
+    const line = gline.trim();
+    if (line) { ctl({ action: 'gcode', line }, line); gline = ''; }
+  }
+
+  // ---------- devices ----------
+
+  function blankForm(f?: Found): Form {
+    return { kind: f?.kind ?? 'bambu', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
+  }
+
+  async function save() {
+    const f = form;
+    const device =
+      f.kind === 'bambu' ? { kind: 'bambu', id: '', name: f.name || 'P1S', host: f.host.trim(), serial: f.serial.trim() }
+      : f.kind === 'grbl' ? { kind: 'grbl', id: '', name: f.name || 'CNC', host: f.host.trim(), port: Number(f.port), udp: f.udp, camera_url: f.camera_url.trim() || null }
+      : { kind: 'moonraker', id: '', name: f.name || 'Klipper', url: f.url.trim() };
+    try {
+      devices.push(await invoke<Device>('add_device', { device, secret: f.secret || null }));
+      form = blankForm();
+      found = found?.filter((x) => (x.serial ?? x.url) !== ((device as Device).serial ?? (device as Device).url)) ?? null;
+      msg = `added ${device.name}`;
+    } catch (e) { fail(e); }
+  }
+
+  async function remove(d: Device) {
+    if (confirming !== d.id) return (confirming = d.id);
+    confirming = null;
+    if (selected === d.id) close();
+    stopCam(d.id);
+    try {
+      await invoke('remove_device', { id: d.id });
+      devices = devices.filter((x) => x.id !== d.id);
+      delete status[d.id];
+      if (thumbs[d.id]) URL.revokeObjectURL(thumbs[d.id]);
+      delete thumbs[d.id];
+    } catch (e) { fail(e); }
+  }
+
+  async function scan() {
+    scanning = true; found = null; msg = '';
+    try {
+      const known = new Set(devices.map((d) => d.serial ?? d.url));
+      found = (await invoke<Found[]>('discover')).filter((f) => !known.has(f.serial ?? f.url));
+    } catch (e) { fail(e); }
+    scanning = false;
+  }
+
+  async function saveDiscord(url: string | null) {
+    try {
+      await invoke('set_discord', { url });
+      discordSet = !!url; discordUrl = '';
+      msg = url ? 'discord webhook stored in system keychain' : 'discord webhook removed';
+    } catch (e) { fail(e); }
+  }
+
+  async function saveSettings(notify: boolean, next: number[], discord = discordOn) {
+    try {
+      await invoke('set_settings', { settings: { notify, discord, milestones: next } });
+      notifyOn = notify; discordOn = discord; milestones = [...new Set(next)].sort((a, b) => a - b);
+    } catch (e) { fail(e); }
+  }
+  const setMilestones = (next: number[]) => saveSettings(notifyOn, next);
+  function setMode(m: typeof alertMode) {
+    alertMode = m;
+    if (m === 'off') saveSettings(false, milestones);
+    else if (m === 'finish') saveSettings(true, [100]);
+    else saveSettings(true, milestones.join() === '100' ? [25, 50, 75, 100] : milestones);
+  }
+  const toggleMark = (m: number) => setMilestones(milestones.includes(m) ? milestones.filter((x) => x !== m) : [...milestones, m]);
+
+  // ---------- formatting ----------
+
+  const deg = (v?: number) => (v == null ? '---' : Math.round(v) + '°');
+  const eta = (m: number) => `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`;
+  const where = (d: Device) => (d.kind === 'moonraker' ? d.url : d.kind === 'grbl' ? `${d.host}:${d.port}${d.udp ? '/udp' : ''}` : d.host);
+  const kindLabel = { bambu: 'BAMBU', moonraker: 'KLIPPER', grbl: 'GRBL' } as const;
+  const stateOf = (s?: Status) => (!s ? 'connecting' : !s.online ? (s.state ? 'offline' : 'connecting') : s.state || 'connecting');
+  // A CNC job reuses the printer states; just say "running" instead of "printing".
+  const label = (d: Device, st: string) => (d.kind === 'grbl' && st === 'printing' ? 'running' : st);
+
+  // ---------- digital rain (themes with --rain: 1, off for reduced motion) ----------
+
+  function startRain() {
+    const ctx = rain.getContext('2d')!;
+    const glyphs = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄ0123456789<>/{}[]$#*+=G01XYZ';
+    const size = 16;
+    let drops: number[] = [];
+    const resize = () => {
+      rain.width = innerWidth; rain.height = innerHeight;
+      drops = Array.from({ length: Math.ceil(innerWidth / size) }, () => Math.random() * -50);
+    };
+    resize();
+    addEventListener('resize', resize);
+    const timer = setInterval(() => {
+      const css = getComputedStyle(document.documentElement);
+      const on = css.getPropertyValue('--rain').trim() === '1' && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!on || document.hidden) { ctx.clearRect(0, 0, rain.width, rain.height); return; }
+      ctx.fillStyle = css.getPropertyValue('--bg').trim() + '22'; // fade trail
+      ctx.fillRect(0, 0, rain.width, rain.height);
+      ctx.fillStyle = css.getPropertyValue('--accent').trim();
+      ctx.font = `${size}px monospace`;
+      drops.forEach((y, i) => {
+        ctx.fillText(glyphs[(Math.random() * glyphs.length) | 0], i * size, y * size);
+        drops[i] = y * size > rain.height && Math.random() > 0.975 ? 0 : y + 1;
+      });
+    }, 60);
+    return () => { clearInterval(timer); removeEventListener('resize', resize); };
+  }
+</script>
+
+<canvas bind:this={rain} class="rain" aria-hidden="true"></canvas>
+
+<div class="shell">
+  <header>
+    <div class="brand"><span class="prompt">&gt;_</span> MAKERMON<span class="cursor">█</span></div>
+    <div class="tabs" role="tablist" aria-label="Sections">
+      <button role="tab" aria-selected={tab === 'dash'} onclick={() => (tab = 'dash')}>[ DASHBOARD ]</button>
+      <button role="tab" aria-selected={tab === 'config'} onclick={() => (tab = 'config')}>[ CONFIG ]</button>
+    </div>
+    <div class="sys dim">
+      NODES <b>{devices.length}</b> · RUN <b class="printing">{running}</b> · ALERT <b class={alerts ? 'failed' : ''}>{alerts}</b>
+    </div>
+  </header>
+
+  {#if msg}
+    <p class="msg" role="alert"><span>&gt; {msg}</span><button class="link" onclick={() => (msg = '')} aria-label="Dismiss">[x]</button></p>
+  {/if}
+
+  {#snippet screen(d: Device, s: Status | undefined, st: string)}
+    {@const img = cams[d.id] || thumbs[d.id]}
+    {#if img}
+      <img src={img} alt="{d.name} camera" />
+    {:else}
+      <div class="placeholder" style="--icon: url({d.kind === 'grbl' ? '/grbl.svg' : '/printer.svg'})"></div>
+    {/if}
+    <span class="badge state {st}">{label(d, st)}</span>
+    {#if d.id in cams}<span class="badge live">● LIVE</span>{/if}
+    {#if st === 'printing' || st === 'paused'}<span class="bar" style="width: {s?.progress ?? 0}%"></span>{/if}
+  {/snippet}
+
+  {#snippet stats(d: Device, s: Status | undefined, st: string)}
+    {@const active = st === 'printing' || st === 'paused'}
+    <dl>
+      {#if s?.file}<dt>FILE</dt><dd class="file">{s.file}</dd>{/if}
+      {#if active}
+        <dt>PROG</dt><dd>{Math.round(s?.progress ?? 0)}%{#if s?.layer}<span class="dim"> · L{s.layer}</span>{/if}</dd>
+        {#if s?.remaining_min != null}<dt>ETA</dt><dd>{eta(s.remaining_min)}</dd>{/if}
+      {/if}
+      {#if d.kind === 'grbl'}
+        <dt>POS</dt><dd>{s?.pos ?? '---'}</dd>
+        <dt>F/S</dt><dd>{s?.feed != null ? Math.round(s.feed) : '---'} / {s?.spindle != null ? Math.round(s.spindle) : '---'}</dd>
+      {:else}
+        <dt>TEMP</dt><dd>N {deg(s?.nozzle)} <span class="dim">·</span> B {deg(s?.bed)}</dd>
+      {/if}
+      <dt>ADDR</dt><dd class="dim">{where(d)}</dd>
+    </dl>
+    {#if s?.error}<div class="err">! {s.error}</div>{/if}
+  {/snippet}
+
+  {#if tab === 'dash' && sel}
+    {@const d = sel}
+    {@const s = status[d.id]}
+    {@const st = stateOf(s)}
+    {@const busy = st === 'printing' || st === 'paused'}
+    {@const online = !!s?.online}
+    <div class="drill" role="tabpanel">
+      <div class="drill-head">
+        <button onclick={close}>[ &lt; back ]</button>
+        <h2>{d.name}</h2>
+        <span class="dim">{kindLabel[d.kind]} · {where(d)}</span>
+      </div>
+
+      <div class="drill-grid">
+        <div class="panel viewer">
+          <div class="thumb">{@render screen(d, s, st)}</div>
+          {#if hasCamera(d)}
+            <div><button onclick={() => (d.id in cams ? stopCam(d.id) : startCam(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
+          {/if}
+          {@render stats(d, s, st)}
+        </div>
+
+        <fieldset class="controls" disabled={!online}>
+          <section class="panel">
+            <div class="title"><h2>// job</h2>{#if !online}<span class="warn">offline: controls disabled</span>{/if}</div>
+            <div class="btns">
+              <button onclick={() => ctl({ action: 'pause' }, d.kind === 'grbl' ? 'feed hold' : 'pause')} disabled={st !== 'printing'}>[ {d.kind === 'grbl' ? 'feed hold' : 'pause'} ]</button>
+              <button onclick={() => ctl({ action: 'resume' }, 'resume')} disabled={st !== 'paused'}>[ resume ]</button>
+              <button class="danger" disabled={!busy} onblur={() => (confirming = null)} onclick={() => confirmThen('stop', () => ctl({ action: 'stop' }, d.kind === 'grbl' ? 'soft reset (stop)' : 'stop'))}>
+                {confirming === 'stop' ? '[ confirm stop ]' : '[ stop ]'}
+              </button>
+              {#if d.kind === 'moonraker'}
+                <button class="estop" onclick={() => ctl({ action: 'e_stop' }, 'EMERGENCY STOP')}>[ E-STOP ]</button>
+              {/if}
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="title"><h2>// motion</h2>{#if busy}<span class="warn">locked: job running</span>{/if}</div>
+            <div class="motion">
+              <div class="pad" role="group" aria-label="Jog X/Y">
+                <span></span><button disabled={busy} onclick={() => jog('Y', 1)}>Y+</button><span></span>
+                <button disabled={busy} onclick={() => jog('X', -1)}>X-</button>
+                <button disabled={busy} onclick={() => ctl({ action: 'home' }, d.kind === 'grbl' ? '$H home' : 'G28 home')} aria-label="Home all axes" title="Home all axes">⌂</button>
+                <button disabled={busy} onclick={() => jog('X', 1)}>X+</button>
+                <span></span><button disabled={busy} onclick={() => jog('Y', -1)}>Y-</button><span></span>
+              </div>
+              <div class="zcol" role="group" aria-label="Jog Z">
+                <button disabled={busy} onclick={() => jog('Z', 1)}>Z+</button>
+                <button disabled={busy} onclick={() => jog('Z', -1)}>Z-</button>
+              </div>
+              <div class="opts">
+                <label>step mm
+                  <select bind:value={step}>{#each [0.1, 1, 10, 50] as v}<option value={v}>{v}</option>{/each}</select>
+                </label>
+                <label>feed mm/min <input type="number" min="1" max="20000" bind:value={feed} /></label>
+                {#if d.kind === 'grbl'}
+                  <button disabled={busy} onclick={() => ctl({ action: 'unlock' }, '$X unlock')}>[ unlock $X ]</button>
+                {/if}
+              </div>
+            </div>
+          </section>
+
+          {#if d.kind !== 'grbl'}
+            <section class="panel">
+              <h2>// thermal</h2>
+              <form class="trow" onsubmit={(e) => { e.preventDefault(); if (nozzleT != null) temp(false, nozzleT); }}>
+                <span>nozzle <b>{deg(s?.nozzle)}</b></span>
+                <input type="number" min="0" max="320" bind:value={nozzleT} placeholder="target °C" aria-label="Nozzle target" />
+                <button disabled={nozzleT == null}>[ set ]</button>
+              </form>
+              <form class="trow" onsubmit={(e) => { e.preventDefault(); if (bedT != null) temp(true, bedT); }}>
+                <span>bed <b>{deg(s?.bed)}</b></span>
+                <input type="number" min="0" max="120" bind:value={bedT} placeholder="target °C" aria-label="Bed target" />
+                <button disabled={bedT == null}>[ set ]</button>
+              </form>
+              <div class="btns">
+                {#each PRESETS as [name, n, b]}
+                  <button onclick={() => { temp(false, n); temp(true, b); }}>[ {name} {n ? `${n}/${b}` : ''} ]</button>
+                {/each}
+              </div>
+            </section>
+          {/if}
+
+          <section class="panel">
+            <h2>// machine</h2>
+            {#if d.kind === 'bambu'}
+              <div class="btns">
+                <span class="dim">light</span>
+                <button onclick={() => ctl({ action: 'light', on: true }, 'chamber light on')}>[ on ]</button>
+                <button onclick={() => ctl({ action: 'light', on: false }, 'chamber light off')}>[ off ]</button>
+              </div>
+              <div class="btns">
+                <span class="dim">speed</span>
+                {#each ['silent', 'standard', 'sport', 'ludicrous'] as n, i}
+                  <button disabled={!busy} onclick={() => ctl({ action: 'speed', level: i + 1 }, `speed ${n}`)}>[ {n} ]</button>
+                {/each}
+              </div>
+              <p class="dim">No response to commands? Recent firmware only takes LAN control with LAN Only + Developer Mode on.</p>
+            {:else if d.kind === 'moonraker'}
+              <form class="btns" onsubmit={(e) => { e.preventDefault(); ctl({ action: 'speed_pct', pct: speedPct }, `speed ${speedPct}%`); }}>
+                <span class="dim">speed %</span>
+                <input type="number" min="10" max="300" bind:value={speedPct} aria-label="Speed factor percent" />
+                <button>[ set ]</button>
+              </form>
+              <div class="btns">
+                <button class="danger" onblur={() => (confirming = null)} onclick={() => confirmThen('restart', () => ctl({ action: 'reset' }, 'firmware restart'))}>
+                  {confirming === 'restart' ? '[ confirm restart ]' : '[ firmware restart ]'}
+                </button>
+              </div>
+            {:else}
+              {#each [false, true] as spindle}
+                <div class="btns">
+                  <span class="dim">{spindle ? 'spindle' : 'feed'} ovr</span>
+                  <button onclick={() => override(spindle, -10)}>[ -10% ]</button>
+                  <button onclick={() => override(spindle, 0)}>[ 100% ]</button>
+                  <button onclick={() => override(spindle, 10)}>[ +10% ]</button>
+                </div>
+              {/each}
+              <div class="btns">
+                <button class="danger" onblur={() => (confirming = null)} onclick={() => confirmThen('reset', () => ctl({ action: 'reset' }, 'soft reset ^X'))}>
+                  {confirming === 'reset' ? '[ confirm reset ]' : '[ soft reset ^X ]'}
+                </button>
+              </div>
+            {/if}
+          </section>
+
+          <section class="panel console">
+            <h2>// console</h2>
+            <form class="trow" onsubmit={sendLine}>
+              <span class="prompt">&gt;</span>
+              <input bind:value={gline} disabled={busy} placeholder={busy ? 'locked: job running' : 'G-code, e.g. G0 X10'} aria-label="G-code line" autocomplete="off" spellcheck="false" />
+              <button disabled={busy || !gline.trim()}>[ send ]</button>
+            </form>
+            <pre class="log" aria-live="polite">{#each log as l}<span class={l.ok ? '' : 'err'}>{l.text}
+</span>{:else}<span class="dim">no commands sent</span>{/each}</pre>
+          </section>
+        </fieldset>
+      </div>
+    </div>
+  {:else if tab === 'dash'}
+    <div class="grid" role="tabpanel">
+      {#each devices as d (d.id)}
+        {@const s = status[d.id]}
+        {@const st = stateOf(s)}
+        <section class="card {st}">
+          <div class="thumb">{@render screen(d, s, st)}</div>
+          <div class="body">
+            <div class="title">
+              <h2><button class="open" onclick={() => open(d)} aria-label="Open {d.name} controls">{d.name}</button></h2>
+              <span class="dim">{kindLabel[d.kind]}</span>
+            </div>
+            {@render stats(d, s, st)}
+          </div>
+        </section>
+      {:else}
+        <div class="empty">
+          <p>&gt; no nodes registered<span class="cursor">█</span></p>
+          <button onclick={() => (tab = 'config')}>[ open config ]</button>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="config" role="tabpanel">
+      <section class="panel">
+        <h2>// devices</h2>
+        {#each devices as d (d.id)}
+          <div class="row">
+            <span><span class="tag">{kindLabel[d.kind]}</span> {d.name} <span class="dim">{where(d)}</span></span>
+            <button class="danger" onclick={() => remove(d)} onblur={() => (confirming = null)}>
+              {confirming === d.id ? '[ confirm rm ]' : '[ rm ]'}
+            </button>
+          </div>
+        {:else}
+          <p class="dim">none yet</p>
+        {/each}
+      </section>
+
+      <section class="panel">
+        <div class="title">
+          <h2>// discover</h2>
+          <button onclick={scan} disabled={scanning}>{scanning ? '[ scanning… ]' : '[ scan network ]'}</button>
+        </div>
+        {#if found}
+          {#each found as f}
+            <div class="row">
+              <span><span class="tag">{kindLabel[f.kind]}</span> {f.name} <span class="dim">{f.kind === 'bambu' ? `${f.model ?? ''} ${f.host}` : f.url}</span></span>
+              <button onclick={() => (form = blankForm(f))}>[ use ]</button>
+            </div>
+          {:else}
+            <p class="dim">nothing new. Bambu printers need LAN mode on; GRBL machines must be added by hand.</p>
+          {/each}
+        {:else}
+          <p class="dim">Bambu over SSDP (~8 s) + Klipper on the local /24.</p>
+        {/if}
+      </section>
+
+      <form class="panel" onsubmit={(e) => { e.preventDefault(); save(); }}>
+        <h2>// add device</h2>
+        <label>type
+          <select bind:value={form.kind}>
+            <option value="bambu">Bambu Lab (LAN mode)</option>
+            <option value="moonraker">Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
+            <option value="grbl">GRBL 1.1 CNC (network)</option>
+          </select>
+        </label>
+        <label>name <input bind:value={form.name} placeholder="workshop-p1s" /></label>
+        {#if form.kind === 'bambu'}
+          <label>ip <input bind:value={form.host} placeholder="192.168.1.50" required /></label>
+          <label>serial <input bind:value={form.serial} required /></label>
+          <label>lan access code <input type="password" bind:value={form.secret} required autocomplete="off" /></label>
+          <p class="dim">printer: Settings → Network → LAN Only / access code</p>
+        {:else if form.kind === 'grbl'}
+          <label>host <input bind:value={form.host} placeholder="192.168.1.70" required /></label>
+          <label>port <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
+          <label>transport
+            <select bind:value={form.udp}>
+              <option value={false}>TCP (telnet bridge: FluidNC, grblHAL, ESP3D)</option>
+              <option value={true}>UDP</option>
+            </select>
+          </label>
+          <label>camera snapshot url <span class="dim">(optional, any IP cam JPEG endpoint)</span>
+            <input bind:value={form.camera_url} placeholder="http://192.168.1.80/snapshot.jpg" />
+          </label>
+          <p class="dim">status queries only, so it can watch a job gSender is running if the bridge allows a 2nd client.</p>
+        {:else}
+          <label>moonraker url <input bind:value={form.url} placeholder="http://192.168.1.60:7125" required /></label>
+          <label>api key <span class="dim">(optional)</span> <input type="password" bind:value={form.secret} autocomplete="off" /></label>
+        {/if}
+        <div><button type="submit">[ add ]</button></div>
+      </form>
+
+      <section class="panel">
+        <h2>// notifications</h2>
+        <p class="dim">desktop alerts (macOS Notification Center / Windows notification center). When enabled, fail / cancel / pause / CNC alarm always alert, plus finish or the progress marks you pick.</p>
+        <div class="row marks" role="radiogroup" aria-label="Job alerts">
+          {#each [['off', 'disabled'], ['finish', 'finish only (100%)'], ['custom', 'progress marks']] as [v, label] (v)}
+            <label><input type="radio" name="alerts" checked={alertMode === v} onchange={() => setMode(v as typeof alertMode)} /> {label}</label>
+          {/each}
+        </div>
+        {#if alertMode === 'custom'}
+          <h3>progress alerts</h3>
+          <p class="dim">notify when a print crosses these marks. 100% = the "finished" alert. Printers only: GRBL streams report no progress.</p>
+          <div class="row marks">
+            {#each marks as m (m)}
+              <label><input type="checkbox" checked={milestones.includes(m)} onchange={() => toggleMark(m)} /> {m}%</label>
+            {/each}
+            <form class="row" onsubmit={(e) => { e.preventDefault(); if (extraMark) setMilestones([...milestones, extraMark]); extraMark = null; }}>
+              <input type="number" min="1" max="100" bind:value={extraMark} placeholder="%" aria-label="Add a custom progress mark" />
+              <button type="submit" disabled={!extraMark || extraMark < 1 || extraMark > 100}>[ add ]</button>
+            </form>
+          </div>
+        {/if}
+        <h3>discord (optional)</h3>
+        <p class="dim">also post the same alerts to a Discord channel. The webhook URL is kept in the system keychain.</p>
+        {#if discordSet}
+          <div class="row">
+            <label><input type="checkbox" checked={discordOn} disabled={!notifyOn} onchange={() => saveSettings(notifyOn, milestones, !discordOn)} /> post alerts to discord {#if !notifyOn}<span class="dim">(notifications disabled)</span>{/if}</label>
+            <button class="danger" onclick={() => saveDiscord(null)}>[ rm webhook ]</button>
+          </div>
+        {:else}
+          <form class="row" onsubmit={(e) => { e.preventDefault(); saveDiscord(discordUrl.trim()); }}>
+            <input type="password" bind:value={discordUrl} placeholder="https://discord.com/api/webhooks/…" aria-label="Discord webhook URL" autocomplete="off" />
+            <button type="submit" disabled={!discordUrl.trim()}>[ save ]</button>
+          </form>
+        {/if}
+        <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button></div>
+      </section>
+
+      <section class="panel">
+        <h2>// appearance</h2>
+        <div class="themes" role="radiogroup" aria-label="Theme">
+          {#each THEMES as [id, name]}
+            <!-- each swatch renders in its own theme's variables -->
+            <button data-theme={id} class="swatch" role="radio" aria-checked={theme === id} onclick={() => (theme = id)}>
+              <span class="dots"><i style="background: var(--accent)"></i><i style="background: var(--ok)"></i><i style="background: var(--warn)"></i><i style="background: var(--err)"></i></span>
+              {name}
+            </button>
+          {/each}
+        </div>
+      </section>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .rain { position: fixed; inset: 0; z-index: 0; opacity: .14; pointer-events: none; }
+  .shell { position: relative; z-index: 1; padding: 0 1.25rem 2rem; }
+
+  header {
+    display: flex; align-items: center; gap: 1.5rem; flex-wrap: wrap; padding: .9rem 0; margin-bottom: 1rem;
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2;
+  }
+  .brand { font-size: 1.15rem; font-weight: 700; letter-spacing: .2em; color: var(--accent); text-shadow: var(--glow); }
+  .prompt { color: var(--dim); }
+  .cursor { animation: blink 1s steps(1) infinite; color: var(--accent); margin-left: .15em; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .tabs { display: flex; gap: .25rem; }
+  .tabs button { border: none; background: none; color: var(--dim); }
+  .tabs button[aria-selected='true'] { color: var(--accent); text-shadow: var(--glow); }
+  .sys { margin-left: auto; font-size: .85rem; letter-spacing: .05em; }
+  .sys b { color: var(--fg); }
+
+  button, input, select {
+    font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line);
+    padding: .4rem .7rem; border-radius: 2px;
+  }
+  button { cursor: pointer; color: var(--accent); text-transform: lowercase; }
+  button:hover:not(:disabled) { border-color: var(--accent); box-shadow: var(--glow); }
+  button:disabled { opacity: .45; cursor: default; }
+  input:focus, select:focus { border-color: var(--accent); outline: none; box-shadow: var(--glow); }
+  .link { border: none; background: none; padding: 0 .25rem; }
+  .danger { color: var(--err); }
+
+  .dim { color: var(--dim); }
+  .ok { color: var(--ok); }
+  .msg { display: flex; justify-content: space-between; gap: 1rem; color: var(--warn); border: 1px dashed var(--line); padding: .4rem .7rem; margin: 0 0 1rem; }
+
+  /* state colours, shared by badges, text and card edges */
+  .printing { --c: var(--accent); } .done { --c: var(--ok); } .paused { --c: var(--warn); }
+  .failed, .cancelled, .offline, .alarm { --c: var(--err); } .idle, .connecting { --c: var(--dim); }
+  b.printing, b.failed { color: var(--c); }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 1rem; }
+  .card { position: relative; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--c, var(--line)); display: flex; flex-direction: column; transition: border-color .15s; }
+  .card:has(.open:hover), .card:has(.open:focus-visible) { border-color: var(--accent); border-left-color: var(--c, var(--accent)); }
+  /* the name button stretches over the whole card, so any click opens the drilldown */
+  .open { all: unset; cursor: pointer; }
+  .open::after { content: ''; position: absolute; inset: 0; z-index: 3; }
+  .open:focus-visible { outline: none; }
+  .card.printing { box-shadow: var(--glow); }
+
+  .thumb { position: relative; aspect-ratio: 16 / 9; border-bottom: 1px solid var(--line); background: var(--bg); overflow: hidden; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb::after { /* scanlines */
+    content: ''; position: absolute; inset: 0; pointer-events: none;
+    background: repeating-linear-gradient(transparent 0 2px, rgb(0 0 0 / .18) 2px 3px);
+  }
+  .placeholder {
+    position: absolute; inset: 18% 25%; background: var(--dim); opacity: .7;
+    mask: var(--icon) center / contain no-repeat; -webkit-mask: var(--icon) center / contain no-repeat;
+  }
+  .badge { position: absolute; top: .5rem; padding: .1rem .45rem; font-size: .75rem; letter-spacing: .1em; text-transform: uppercase; background: rgb(0 0 0 / .65); z-index: 1; }
+  .badge.state { left: .5rem; color: var(--c); border: 1px solid var(--c); }
+  .badge.live { right: .5rem; color: var(--err); animation: blink 1.4s steps(1) infinite; }
+  .bar { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--c); box-shadow: var(--glow); z-index: 1; transition: width .6s; }
+
+  .body { padding: .75rem .9rem .9rem; }
+  .title { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; }
+  h2 { margin: 0 0 .5rem; font-size: 1rem; color: var(--fg); letter-spacing: .04em; }
+  h3 { margin: .8rem 0 0; font-size: .85rem; color: var(--accent); }
+  .marks { justify-content: flex-start; flex-wrap: wrap; border: 0; }
+  .marks input[type='number'] { width: 5rem; }
+  dl { display: grid; grid-template-columns: 3.5rem 1fr; gap: .15rem .5rem; margin: 0; font-size: .9rem; }
+  dt { color: var(--dim); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .file { color: var(--accent); }
+  .err { color: var(--err); font-size: .85rem; margin-top: .5rem; overflow-wrap: anywhere; white-space: pre-line; }
+  .empty { grid-column: 1 / -1; color: var(--dim); }
+
+  .config { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 1rem; align-items: start; }
+  .panel { background: var(--panel); border: 1px solid var(--line); padding: 1rem; display: flex; flex-direction: column; gap: .6rem; }
+  .panel h2 { color: var(--accent); text-shadow: var(--glow); }
+  .panel p { margin: 0; font-size: .85rem; }
+  label { display: flex; flex-direction: column; gap: .25rem; font-size: .85rem; color: var(--dim); }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: .5rem; border-bottom: 1px dashed var(--line); padding-bottom: .4rem; }
+  .row input { flex: 1; }
+  .tag { color: var(--bg); background: var(--dim); padding: 0 .35rem; font-size: .75rem; margin-right: .35rem; }
+
+  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .5rem; }
+  .swatch { background: var(--bg); color: var(--fg); text-align: left; display: flex; flex-direction: column; gap: .4rem; text-transform: none; }
+  .swatch[aria-checked='true'] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .dots { display: flex; gap: .3rem; }
+  .dots i { width: .8rem; height: .8rem; border-radius: 50%; display: block; }
+
+  .warn { color: var(--warn); font-size: .8rem; }
+  .drill-head { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
+  .drill-head h2 { margin: 0; font-size: 1.2rem; color: var(--accent); text-shadow: var(--glow); }
+  .drill-grid { display: grid; grid-template-columns: minmax(320px, 1.3fr) minmax(340px, 1fr); gap: 1rem; align-items: start; }
+  @media (max-width: 860px) { .drill-grid { grid-template-columns: 1fr; } }
+  .viewer .thumb { border: 1px solid var(--line); }
+  .controls { border: none; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 1rem; }
+  .btns { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .btns input { width: 6rem; }
+  .trow { display: grid; grid-template-columns: 9rem 1fr auto; gap: .5rem; align-items: center; }
+  .console .trow { grid-template-columns: auto 1fr auto; }
+  .motion { display: flex; gap: 1rem; flex-wrap: wrap; align-items: flex-start; }
+  .pad { display: grid; grid-template-columns: repeat(3, 3rem); grid-auto-rows: 3rem; gap: .3rem; }
+  .zcol { display: grid; grid-auto-rows: 3rem; gap: .3rem; grid-template-columns: 3rem; padding-top: 1.65rem; }
+  .pad button, .zcol button { padding: 0; text-transform: none; font-weight: 700; }
+  .opts { display: flex; flex-direction: column; gap: .5rem; min-width: 9rem; }
+  .estop { color: var(--bg); background: var(--err); border-color: var(--err); font-weight: 700; margin-left: auto; }
+  .log { margin: 0; max-height: 11rem; overflow: auto; font: inherit; font-size: .85rem; white-space: pre-wrap; background: var(--bg); border: 1px solid var(--line); padding: .5rem; }
+
+  @media (prefers-reduced-motion: reduce) { .cursor, .badge.live { animation: none; } .bar { transition: none; } }
+</style>

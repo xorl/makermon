@@ -1,0 +1,392 @@
+mod codes;
+mod discover;
+mod printers;
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use printers::Status;
+use serde::{Deserialize, Serialize};
+use tauri::{
+    async_runtime::{spawn, JoinHandle},
+    ipc::{Channel, Response},
+    AppHandle, Emitter, Manager, State,
+};
+use tauri_plugin_notification::NotificationExt;
+
+/// Saved to devices.json in the app config dir. Secrets (access codes, API keys) are NOT in here:
+/// they live in the OS credential store (macOS Keychain / Windows Credential Manager).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Device {
+    Bambu { id: String, name: String, host: String, serial: String },
+    Moonraker { id: String, name: String, url: String },
+    Grbl { id: String, name: String, host: String, port: u16, #[serde(default)] udp: bool, camera_url: Option<String> },
+}
+impl Device {
+    fn id(&self) -> &str {
+        match self {
+            Self::Bambu { id, .. } | Self::Moonraker { id, .. } | Self::Grbl { id, .. } => id,
+        }
+    }
+}
+
+/// How to send commands to a running monitor. Moonraker needs none: it's plain HTTP.
+enum Ctl {
+    Bambu { client: rumqttc::AsyncClient, serial: String },
+    Grbl(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct Mon {
+    devices: Mutex<Vec<Device>>,
+    statuses: Mutex<HashMap<String, Status>>,
+    tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    cams: Mutex<HashMap<String, JoinHandle<()>>>,
+    ctl: Mutex<HashMap<String, Ctl>>,
+    settings: Mutex<Settings>,
+    http: reqwest::Client,
+}
+
+/// settings.json in the app config dir.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Settings {
+    /// Master switch for job alerts (desktop + Discord). The test button ignores it.
+    notify: bool,
+    /// Also post job alerts to the Discord webhook (when one is stored). Only applies while `notify` is on.
+    discord: bool,
+    /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
+    milestones: Vec<u8>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { notify: true, discord: true, milestones: vec![100] }
+    }
+}
+
+// ---------- secrets ----------
+
+const DISCORD: &str = "discord_webhook";
+fn device_key(id: &str) -> String {
+    format!("device:{id}")
+}
+fn get_secret(key: &str) -> Option<String> {
+    keyring::Entry::new("makermon", key).ok()?.get_password().ok()
+}
+fn set_secret(key: &str, val: Option<&str>) -> Result<(), String> {
+    let e = keyring::Entry::new("makermon", key).map_err(|e| e.to_string())?;
+    match val.filter(|v| !v.is_empty()) {
+        Some(v) => e.set_password(v),
+        None => match e.delete_credential() {
+            Err(keyring::Error::NoEntry) => Ok(()),
+            r => r,
+        },
+    }
+    .map_err(|e| format!("credential store: {e}"))
+}
+
+// ---------- persistence ----------
+
+fn devices_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("devices.json"))
+}
+fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("settings.json"))
+}
+fn save(app: &AppHandle) -> Result<(), String> {
+    let path = devices_path(app)?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&*app.state::<Mon>().devices.lock().unwrap()).unwrap();
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+// ---------- monitoring + notifications ----------
+
+fn start(app: &AppHandle, d: Device) {
+    let id = d.id().to_string();
+    let a = app.clone();
+    let on = move |s: Status| on_status(&a, s);
+    let task = match d {
+        Device::Bambu { id, name, host, serial } => {
+            let (client, el) = printers::bambu_client(&id, &host, get_secret(&device_key(&id)).unwrap_or_default());
+            let ctl = Ctl::Bambu { client: client.clone(), serial: serial.clone() };
+            app.state::<Mon>().ctl.lock().unwrap().insert(id.clone(), ctl);
+            spawn(printers::bambu(id, name, serial, client, el, on))
+        }
+        Device::Moonraker { id, name, url } => {
+            let key = get_secret(&device_key(&id));
+            spawn(printers::moonraker(id, name, url, key, app.state::<Mon>().http.clone(), on))
+        }
+        Device::Grbl { id, name, host, port, udp, .. } => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            app.state::<Mon>().ctl.lock().unwrap().insert(id.clone(), Ctl::Grbl(tx));
+            spawn(printers::grbl(id, name, host, port, udp, rx, on))
+        }
+    };
+    app.state::<Mon>().tasks.lock().unwrap().insert(id, task);
+}
+
+fn on_status(app: &AppHandle, new: Status) {
+    let prev = app.state::<Mon>().statuses.lock().unwrap().insert(new.id.clone(), new.clone());
+    let _ = app.emit("status", &new);
+    let Settings { notify: on, milestones: marks, .. } = app.state::<Mon>().settings.lock().unwrap().clone();
+    if !on {
+        return;
+    }
+    let prev = prev.unwrap_or_default();
+    if let Some(m) = printers::milestone(&prev, &new, &marks) {
+        let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
+        notify(app, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
+    } else if let Some(verb) = printers::transition(&prev.state, &new.state) {
+        if verb != "finished" || marks.contains(&100) {
+            notify(app, format!("{} {verb}", new.name), new.file.unwrap_or_default());
+        }
+    }
+}
+
+fn notify(app: &AppHandle, title: String, body: String) {
+    if let Err(e) = app.notification().builder().title(&title).body(&body).show() {
+        eprintln!("notification: {e}");
+    }
+    if !app.state::<Mon>().settings.lock().unwrap().discord {
+        return;
+    }
+    if let Some(hook) = get_secret(DISCORD) {
+        let http = app.state::<Mon>().http.clone();
+        spawn(async move {
+            if let Err(e) = discord(&http, &hook, &title, &body).await {
+                eprintln!("{e}");
+            }
+        });
+    }
+}
+
+async fn discord(http: &reqwest::Client, hook: &str, title: &str, body: &str) -> Result<(), String> {
+    let content = if body.is_empty() { format!("**{title}**") } else { format!("**{title}**\n{body}") };
+    http.post(hook)
+        .json(&serde_json::json!({ "content": content }))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map(drop)
+        .map_err(|e| format!("Discord: {e}"))
+}
+
+// ---------- commands ----------
+
+#[tauri::command]
+fn list_devices(mon: State<Mon>) -> Vec<Device> {
+    mon.devices.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn statuses(mon: State<Mon>) -> Vec<Status> {
+    mon.statuses.lock().unwrap().values().cloned().collect()
+}
+
+#[tauri::command]
+fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Result<Device, String> {
+    let new_id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    match &mut device {
+        Device::Bambu { id, host, serial, .. } => {
+            if host.trim().is_empty() || serial.trim().is_empty() || secret.as_deref().unwrap_or("").is_empty() {
+                return Err("Bambu printers need an IP, serial number and LAN access code".into());
+            }
+            *id = new_id.clone();
+        }
+        Device::Moonraker { id, url, .. } => {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err("URL must start with http:// (e.g. http://192.168.1.60:7125)".into());
+            }
+            *id = new_id.clone();
+        }
+        Device::Grbl { id, host, port, camera_url, .. } => {
+            if host.trim().is_empty() || *port == 0 {
+                return Err("GRBL machines need a host and port (telnet bridges usually use 23)".into());
+            }
+            *camera_url = camera_url.take().filter(|u| !u.trim().is_empty());
+            if let Some(u) = camera_url {
+                reqwest::Url::parse(u).map_err(|_| "Camera URL must be a full http:// snapshot URL")?;
+            }
+            *id = new_id.clone();
+        }
+    }
+    set_secret(&device_key(&new_id), secret.as_deref())?;
+    app.state::<Mon>().devices.lock().unwrap().push(device.clone());
+    save(&app)?;
+    start(&app, device.clone());
+    Ok(device)
+}
+
+#[tauri::command]
+fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
+    let mon = app.state::<Mon>();
+    for map in [&mon.tasks, &mon.cams] {
+        if let Some(t) = map.lock().unwrap().remove(&id) {
+            t.abort();
+        }
+    }
+    mon.statuses.lock().unwrap().remove(&id);
+    mon.ctl.lock().unwrap().remove(&id);
+    mon.devices.lock().unwrap().retain(|d| d.id() != id);
+    save(&app)?;
+    set_secret(&device_key(&id), None)
+}
+
+#[tauri::command]
+async fn discover(app: AppHandle) -> Result<Vec<discover::Found>, String> {
+    let http = app.state::<Mon>().http.clone();
+    discover::discover(&http).await
+}
+
+/// Feed camera frames to `on_frame` until it returns false. One code path for live view and thumbnails.
+async fn camera(app: &AppHandle, id: &str, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+    let mon = app.state::<Mon>();
+    let dev = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
+    let secret = get_secret(&device_key(id));
+    match dev {
+        Device::Bambu { host, .. } => printers::bambu_camera(&host, &secret.unwrap_or_default(), on_frame).await.map_err(|e| e.to_string()),
+        Device::Moonraker { url, .. } => printers::moonraker_camera(&mon.http, &url, secret.as_deref(), on_frame).await,
+        Device::Grbl { camera_url: Some(u), .. } => printers::snapshot_loop(&mon.http, reqwest::Url::parse(&u).map_err(|e| e.to_string())?, on_frame).await,
+        Device::Grbl { camera_url: None, .. } => Err("no camera".into()),
+    }
+}
+
+/// One JPEG for the dashboard thumbnail.
+#[tauri::command]
+async fn snapshot(app: AppHandle, id: String) -> Result<Response, String> {
+    let mut jpg = None;
+    let grab = camera(&app, &id, |f| { jpg = Some(f); false });
+    tokio::time::timeout(std::time::Duration::from_secs(10), grab).await.map_err(|_| "camera timed out")??;
+    jpg.map(Response::new).ok_or_else(|| "no frame".into())
+}
+
+/// Streams JPEG frames to the UI over a channel until camera_stop (or the UI drops the channel).
+#[tauri::command]
+fn camera_start(app: AppHandle, id: String, frames: Channel<Response>) -> Result<(), String> {
+    let (a, cid) = (app.clone(), id.clone());
+    let task = spawn(async move {
+        let res = camera(&a, &cid, |jpg| frames.send(Response::new(jpg)).is_ok()).await;
+        if let Err(error) = res {
+            let _ = a.emit("camera_error", serde_json::json!({ "id": cid, "error": error }));
+        }
+    });
+    if let Some(old) = app.state::<Mon>().cams.lock().unwrap().insert(id, task) {
+        old.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn camera_stop(mon: State<Mon>, id: String) {
+    if let Some(t) = mon.cams.lock().unwrap().remove(&id) {
+        t.abort();
+    }
+}
+
+#[tauri::command]
+async fn control(app: AppHandle, id: String, action: printers::Action) -> Result<(), String> {
+    let mon = app.state::<Mon>();
+    let dev = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
+    let st = mon.statuses.lock().unwrap().get(&id).cloned().unwrap_or_default();
+    if !st.online {
+        return Err("device is offline".into()); // don't queue commands to replay on reconnect
+    }
+    printers::check(&action, &st.state)?;
+    match dev {
+        Device::Moonraker { url, .. } => {
+            let key = get_secret(&device_key(&id));
+            printers::moonraker_control(&mon.http, &url, key.as_deref(), &action).await
+        }
+        Device::Bambu { .. } | Device::Grbl { .. } => match mon.ctl.lock().unwrap().get(&id).ok_or("not connected")? {
+            Ctl::Bambu { client, serial } => printers::bambu_send(client, serial, &action),
+            Ctl::Grbl(tx) => tx.send(printers::grbl_bytes(&action)?).map_err(|_| "not connected".into()),
+        },
+    }
+}
+
+#[tauri::command]
+fn discord_configured() -> bool {
+    get_secret(DISCORD).is_some()
+}
+
+#[tauri::command]
+fn set_discord(url: Option<String>) -> Result<(), String> {
+    if let Some(u) = url.as_deref().filter(|u| !u.is_empty()) {
+        if !u.starts_with("https://discord.com/api/webhooks/") && !u.starts_with("https://discordapp.com/api/webhooks/") {
+            return Err("That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/…)".into());
+        }
+    }
+    set_secret(DISCORD, url.as_deref())
+}
+
+#[tauri::command]
+fn get_settings(mon: State<Mon>) -> Settings {
+    mon.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
+    if settings.milestones.iter().any(|&m| m == 0 || m > 100) {
+        return Err("milestones must be between 1 and 100".into());
+    }
+    settings.milestones.sort_unstable();
+    settings.milestones.dedup();
+    let path = settings_path(&app)?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+    *app.state::<Mon>().settings.lock().unwrap() = settings;
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_notify(app: AppHandle) -> Result<(), String> {
+    let (title, body) = ("MakerMon test", "Notifications are working");
+    app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())?;
+    let on = app.state::<Mon>().settings.lock().unwrap().discord;
+    match get_secret(DISCORD).filter(|_| on) {
+        Some(hook) => discord(&app.state::<Mon>().http, &hook, title, body).await,
+        None => Ok(()),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(Mon::default())
+        .setup(|app| {
+            let h = app.handle().clone();
+            // A corrupt file must fail loudly, not be silently replaced by an empty list on next save.
+            let devices: Vec<Device> = match std::fs::read_to_string(devices_path(&h)?) {
+                Ok(s) => serde_json::from_str(&s)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => return Err(e.into()),
+            };
+            match std::fs::read_to_string(settings_path(&h)?) {
+                Ok(s) => *h.state::<Mon>().settings.lock().unwrap() = serde_json::from_str(&s)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let cache = h.path().app_cache_dir()?.join("bambu_codes.json");
+            spawn(codes::load_bambu(h.state::<Mon>().http.clone(), cache));
+            for d in &devices {
+                start(&h, d.clone());
+            }
+            *h.state::<Mon>().devices.lock().unwrap() = devices;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_devices, statuses, add_device, remove_device, discover,
+            control, snapshot, camera_start, camera_stop, discord_configured, set_discord, test_notify,
+            get_settings, set_settings
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100" fill="none" stroke="#000" stroke-width="4">
+  <!-- generic 3D printer: frame, gantry, hotend, bed, part -->
+  <rect x="40" y="6" width="80" height="88" rx="4"/>
+  <line x1="40" y1="30" x2="120" y2="30"/>
+  <polygon points="72,30 88,30 84,42 76,42" fill="#000"/>
+  <line x1="80" y1="42" x2="80" y2="48"/>
+  <line x1="48" y1="78" x2="112" y2="78"/>
+  <rect x="70" y="58" width="20" height="20" fill="#000"/>
+</svg>

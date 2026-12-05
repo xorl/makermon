@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 100">
+  <!-- placeholder mark (spindle + end mill over stock); drop the official GRBL logo here to replace it -->
+  <rect x="58" y="2" width="44" height="22" rx="3"/>
+  <rect x="70" y="24" width="20" height="8"/>
+  <polygon points="74,32 86,32 86,38 74,44 86,46 74,52 86,54 80,60 74,54"/>
+  <rect x="24" y="63" width="112" height="5" rx="1"/>
+  <text x="80" y="94" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22" font-weight="700" letter-spacing="8">GRBL</text>
+</svg>

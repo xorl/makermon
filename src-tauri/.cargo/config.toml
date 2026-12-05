@@ -1,0 +1,3 @@
+# macOS dev builds: re-sign with a stable identity so Keychain stops prompting (scripts/dev-sign.sh).
+[target.'cfg(target_os = "macos")']
+runner = "scripts/dev-sign.sh"

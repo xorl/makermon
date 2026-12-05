@@ -1,0 +1,42 @@
+/* Themes are plain CSS variables. Palettes follow the published schemes they're named after.
+   Add one: copy a block, change the values, add it to THEMES in +page.svelte. */
+:root, [data-theme='matrix'] {
+  --bg: #020a04; --panel: #061409; --line: #0f3d1a; --fg: #b8ffc4; --dim: #3fa65a;
+  --accent: #00ff41; --ok: #00ff41; --warn: #d4ff00; --err: #ff3b3b;
+  --glow: 0 0 6px rgb(0 255 65 / .55); --rain: 1;
+}
+[data-theme='amber'] {
+  --bg: #0d0700; --panel: #170d00; --line: #4a3000; --fg: #ffd27a; --dim: #b07a00;
+  --accent: #ffb000; --ok: #ffd000; --warn: #ff7a00; --err: #ff4d2e;
+  --glow: 0 0 6px rgb(255 176 0 / .5); --rain: 1;
+}
+[data-theme='dracula'] {
+  --bg: #282a36; --panel: #21222c; --line: #44475a; --fg: #f8f8f2; --dim: #8b95c9;
+  --accent: #bd93f9; --ok: #50fa7b; --warn: #f1fa8c; --err: #ff5555; --glow: none; --rain: 0;
+}
+[data-theme='nord'] {
+  --bg: #2e3440; --panel: #3b4252; --line: #4c566a; --fg: #eceff4; --dim: #a3afc2;
+  --accent: #88c0d0; --ok: #a3be8c; --warn: #ebcb8b; --err: #bf616a; --glow: none; --rain: 0;
+}
+[data-theme='gruvbox'] {
+  --bg: #282828; --panel: #32302f; --line: #504945; --fg: #ebdbb2; --dim: #a89984;
+  --accent: #fabd2f; --ok: #b8bb26; --warn: #fe8019; --err: #fb4934; --glow: none; --rain: 0;
+}
+[data-theme='catppuccin'] {
+  --bg: #1e1e2e; --panel: #181825; --line: #45475a; --fg: #cdd6f4; --dim: #a6adc8;
+  --accent: #cba6f7; --ok: #a6e3a1; --warn: #f9e2af; --err: #f38ba8; --glow: none; --rain: 0;
+}
+[data-theme='tokyonight'] {
+  --bg: #1a1b26; --panel: #16161e; --line: #414868; --fg: #c0caf5; --dim: #8089b3;
+  --accent: #7aa2f7; --ok: #9ece6a; --warn: #e0af68; --err: #f7768e; --glow: none; --rain: 0;
+}
+[data-theme='solarized'] {
+  --bg: #002b36; --panel: #073642; --line: #2a5561; --fg: #eee8d5; --dim: #93a1a1;
+  --accent: #2aa198; --ok: #859900; --warn: #b58900; --err: #dc322f; --glow: none; --rain: 0;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--fg); }
+body { font: 14px/1.45 ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace; }
+::selection { background: var(--accent); color: var(--bg); }
+:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }

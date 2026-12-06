@@ -66,6 +66,7 @@ struct Mon {
     seen: Mutex<HashMap<String, std::time::Instant>>,
     /// Newer GitHub release found by the update check: (version tag, release page URL).
     update: Mutex<Option<(String, String)>>,
+    watch: Mutex<HashMap<String, shop::Watch>>,
     http: reqwest::Client,
 }
 
@@ -91,12 +92,16 @@ struct Settings {
     check_updates: bool,
     /// Release tag already announced with a notification, so each release notifies once.
     notified_release: String,
+    /// "Bed cooled, ready to remove the part" below this °C after a job that heated the bed. 0 = off.
+    bed_cool: u8,
+    /// Alert when a running job shows no progress for this many minutes. 0 = off.
+    stall_min: u16,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), milestones: vec![100] }
+        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
     }
 }
 
@@ -221,16 +226,29 @@ fn on_status(app: &AppHandle, new: Status) {
     tray::refresh(app);
     let prev = prev.unwrap_or_default();
     workshop(app, &prev, &new);
-    let Settings { notify: on, milestones: marks, .. } = app.state::<Mon>().settings.lock().unwrap().clone();
+    let Settings { notify: on, milestones: marks, bed_cool, stall_min, .. } = app.state::<Mon>().settings.lock().unwrap().clone();
+    let walk = {
+        let mon = app.state::<Mon>();
+        let mut w = mon.watch.lock().unwrap();
+        shop::watch(w.entry(new.id.clone()).or_default(), &prev, &new, std::time::Instant::now(), bed_cool, stall_min)
+    };
     if !on {
         return;
+    }
+    match walk {
+        Some(shop::Alert::BedCool(t)) => notify(app, format!("{}: bed cooled to {t:.0}°", new.name), "Ready to remove the part".into()),
+        Some(shop::Alert::Stalled(m)) => {
+            let what = new.file.clone().unwrap_or_default();
+            alert(app, format!("{} may be stuck", new.name), format!("No progress for {m} min · {what}"), Some(new.id.clone()));
+        }
+        None => {}
     }
     if let Some(m) = printers::milestone(&prev, &new, &marks) {
         let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
         notify(app, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
     } else if let Some(verb) = printers::transition(&prev.state, &new.state) {
         if verb != "finished" || marks.contains(&100) {
-            notify(app, format!("{} {verb}", new.name), new.file.unwrap_or_default());
+            alert(app, format!("{} {verb}", new.name), new.file.unwrap_or_default(), Some(new.id.clone())); // with a camera photo on Discord
         }
     }
 }
@@ -281,6 +299,11 @@ async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
 }
 
 fn notify(app: &AppHandle, title: String, body: String) {
+    alert(app, title, body, None);
+}
+
+/// Desktop notification, plus Discord when enabled. `photo`: device whose camera frame goes with the Discord post.
+fn alert(app: &AppHandle, title: String, body: String, photo: Option<String>) {
     if let Err(e) = app.notification().builder().title(&title).body(&body).show() {
         eprintln!("notification: {e}");
     }
@@ -288,20 +311,31 @@ fn notify(app: &AppHandle, title: String, body: String) {
         return;
     }
     if let Some(hook) = get_secret(DISCORD) {
-        let http = app.state::<Mon>().http.clone();
+        let (a, http) = (app.clone(), app.state::<Mon>().http.clone());
         spawn(async move {
-            if let Err(e) = discord(&http, &hook, &title, &body).await {
+            // No camera, or busy (the P1S allows one viewer): post the text alone.
+            let jpg = match photo {
+                Some(id) => grab(&a, &id).await.ok(),
+                None => None,
+            };
+            if let Err(e) = discord(&http, &hook, &title, &body, jpg).await {
                 eprintln!("{e}");
             }
         });
     }
 }
 
-async fn discord(http: &reqwest::Client, hook: &str, title: &str, body: &str) -> Result<(), String> {
+async fn discord(http: &reqwest::Client, hook: &str, title: &str, body: &str, jpg: Option<Vec<u8>>) -> Result<(), String> {
     let content = if body.is_empty() { format!("**{title}**") } else { format!("**{title}**\n{body}") };
-    http.post(hook)
-        .json(&serde_json::json!({ "content": content }))
-        .send()
+    let payload = serde_json::json!({ "content": content });
+    let req = match jpg {
+        Some(j) => {
+            let file = reqwest::multipart::Part::bytes(j).file_name("camera.jpg").mime_str("image/jpeg").map_err(|e| e.to_string())?;
+            http.post(hook).multipart(reqwest::multipart::Form::new().text("payload_json", payload.to_string()).part("files[0]", file))
+        }
+        None => http.post(hook).json(&payload),
+    };
+    req.send()
         .await
         .and_then(|r| r.error_for_status())
         .map(drop)
@@ -492,10 +526,15 @@ async fn camera(app: &AppHandle, id: &str, live: bool, on_frame: impl FnMut(Vec<
 /// One JPEG for the dashboard thumbnail.
 #[tauri::command]
 async fn snapshot(app: AppHandle, id: String) -> Result<Response, String> {
+    grab(&app, &id).await.map(Response::new)
+}
+
+/// One camera frame (JPEG), 10 s max.
+async fn grab(app: &AppHandle, id: &str) -> Result<Vec<u8>, String> {
     let mut jpg = None;
-    let grab = camera(&app, &id, false, |f| { jpg = Some(f); false });
-    tokio::time::timeout(std::time::Duration::from_secs(10), grab).await.map_err(|_| "camera timed out")??;
-    jpg.map(Response::new).ok_or_else(|| "no frame".into())
+    let cam = camera(app, id, false, |f| { jpg = Some(f); false });
+    tokio::time::timeout(std::time::Duration::from_secs(10), cam).await.map_err(|_| "camera timed out")??;
+    jpg.ok_or_else(|| "no frame".into())
 }
 
 /// Streams JPEG frames to the UI over a channel until camera_stop (or the UI drops the channel).
@@ -605,6 +644,9 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     if settings.milestones.iter().any(|&m| m == 0 || m > 100) {
         return Err("milestones must be between 1 and 100".into());
     }
+    if settings.bed_cool > 60 || settings.stall_min > 1440 {
+        return Err("bed cool-down is 0-60 °C, stall time 0-1440 min".into());
+    }
     settings.milestones.sort_unstable();
     settings.milestones.dedup();
     let al = app.autolaunch();
@@ -656,7 +698,7 @@ async fn test_notify(app: AppHandle) -> Result<(), String> {
     app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())?;
     let on = app.state::<Mon>().settings.lock().unwrap().discord;
     match get_secret(DISCORD).filter(|_| on) {
-        Some(hook) => discord(&app.state::<Mon>().http, &hook, title, body).await,
+        Some(hook) => discord(&app.state::<Mon>().http, &hook, title, body, None).await,
         None => Ok(()),
     }
 }
@@ -670,6 +712,14 @@ pub fn run() {
         .manage(Mon::default())
         .setup(|app| {
             let h = app.handle().clone();
+            // macOS App Nap throttles timers of apps without a visible window, which would delay alerts while
+            // MakerMon sits in the tray. Declaring ongoing user-requested work opts out; idle system sleep is still allowed.
+            #[cfg(target_os = "macos")]
+            {
+                use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+                let reason = NSString::from_str("Watching machines for job alerts");
+                std::mem::forget(NSProcessInfo::processInfo().beginActivityWithOptions_reason(NSActivityOptions::UserInitiatedAllowingIdleSystemSleep, &reason));
+            }
             // A corrupt file must fail loudly, not be silently replaced by an empty list on next save.
             let devices: Vec<Device> = match std::fs::read_to_string(devices_path(&h)?) {
                 Ok(s) => serde_json::from_str(&s)?,

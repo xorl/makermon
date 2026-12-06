@@ -23,7 +23,13 @@ Config → Notifications: **disabled** (no job alerts at all), **finish only (10
 
 Desktop alerts use the OS notification centre: Notification Center on macOS, toasts in Windows notification center (Win+N) on Windows. In dev builds they show up as from Terminal (macOS) or PowerShell (Windows); the installed app shows as MakerMon. Windows Do Not Disturb / Focus hides them.
 
-Discord is an optional extra on top: once a webhook is saved, tick **post alerts to discord** to send the same alerts there too. It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it.
+**Walk-away alerts** (on by default, both adjustable or off):
+- **Bed cooled:** after a job, "bed cooled to 34°, ready to remove the part" once the bed drops below 35 °C. Only jobs that heated the bed past that (+5 °C) count, so cold-plate prints and CNC jobs never alert.
+- **Stuck job:** a running job that shows no progress for 30 min. Progress %, layer and (GRBL) position all count as movement, so a long Bambu print with slow whole-% steps doesn't false-alarm while layers advance.
+
+Discord is an optional extra on top: once a webhook is saved, tick **post alerts to discord** to send the same alerts there too. Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it.
+
+On macOS MakerMon opts out of App Nap, so a hidden window doesn't slow its checks down. The Mac can still sleep normally; nothing runs while it's asleep.
 
 ## Tray icon
 

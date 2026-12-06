@@ -43,8 +43,8 @@
   let discordSet = $state(false);
   let discordUrl = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
-  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, milestones: [100] });
+  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -806,8 +806,23 @@
             </form>
           </div>
         {/if}
+        <h3>walk-away alerts</h3>
+        <div class="checks">
+          <label class="btns">
+            <input type="checkbox" checked={cfg.bed_cool > 0} disabled={!cfg.notify} onchange={() => saveSettings({ bed_cool: cfg.bed_cool ? 0 : 35 })} />
+            bed cooled below
+            <input type="number" min="1" max="60" value={cfg.bed_cool || 35} disabled={!cfg.notify || !cfg.bed_cool} aria-label="Bed cool-down °C" onchange={(e) => saveSettings({ bed_cool: Number(e.currentTarget.value) })} />
+            °C: ready to remove the part <span class="dim">(only after jobs that heated the bed)</span>
+          </label>
+          <label class="btns">
+            <input type="checkbox" checked={cfg.stall_min > 0} disabled={!cfg.notify} onchange={() => saveSettings({ stall_min: cfg.stall_min ? 0 : 30 })} />
+            job shows no progress for
+            <input type="number" min="1" max="1440" value={cfg.stall_min || 30} disabled={!cfg.notify || !cfg.stall_min} aria-label="Stall minutes" onchange={(e) => saveSettings({ stall_min: Number(e.currentTarget.value) })} />
+            min <span class="dim">(clog, frozen host; progress, layer and CNC position all count as movement)</span>
+          </label>
+        </div>
         <h3>discord (optional)</h3>
-        <p class="dim">also post the same alerts to a Discord channel. The webhook URL is kept in the system keychain.</p>
+        <p class="dim">also post the same alerts to a Discord channel, with a camera photo on finish / fail / stuck alerts. The webhook URL is kept in the system keychain.</p>
         {#if discordSet}
           <div class="row">
             <label><input type="checkbox" checked={cfg.discord} disabled={!cfg.notify} onchange={() => saveSettings({ discord: !cfg.discord })} /> post alerts to discord {#if !cfg.notify}<span class="dim">(notifications disabled)</span>{/if}</label>

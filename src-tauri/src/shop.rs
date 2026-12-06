@@ -1,7 +1,11 @@
 //! Per-device workshop extras, saved in shop.json: run hours with maintenance reminders, macro buttons,
 //! and smart-plug rules (dust collector on when a job starts, power off on an alarm, …).
 
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
+
+use crate::printers::Status;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -126,9 +130,102 @@ pub fn validate(s: &Shop) -> Result<(), String> {
     s.plugs.iter().try_for_each(|p| url(p).map(drop))
 }
 
+// ---------- "walk away" alerts ----------
+
+/// Per-device memory for the bed cool-down and stall alerts.
+#[derive(Default)]
+pub struct Watch {
+    /// The running job heated the bed (so a cool-down alert makes sense).
+    heated: bool,
+    /// Job ended with a hot bed: alert once it drops below the threshold.
+    cool_armed: bool,
+    /// Last progress/layer/position seen while running, and since when it hasn't changed.
+    sig: String,
+    since: Option<Instant>,
+    stall_sent: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Alert {
+    /// Bed temperature now
+    BedCool(f64),
+    /// Minutes without progress
+    Stalled(u64),
+}
+
+/// `bed_cool`: °C to call the part ready (0 = off). Only jobs that heated the bed past it (+5 °C) count, so
+/// unheated prints (and CNC jobs, which report no bed) never alert. `stall_min`: minutes without progress (0 = off).
+pub fn watch(w: &mut Watch, prev: &Status, new: &Status, now: Instant, bed_cool: u8, stall_min: u16) -> Option<Alert> {
+    if !new.online {
+        return None;
+    }
+    let (was, is) = (job(&prev.state), job(&new.state));
+    if is && !was {
+        *w = Watch::default(); // a new job: forget the last one's bed and progress
+    }
+    let limit = f64::from(bed_cool);
+    if is && new.bed.is_some_and(|b| b > limit + 5.0) {
+        w.heated = true;
+    }
+    if was && !is {
+        w.cool_armed = w.heated && bed_cool > 0;
+    }
+    if w.cool_armed && !is {
+        if let Some(b) = new.bed.filter(|&b| b < limit) {
+            w.cool_armed = false;
+            return Some(Alert::BedCool(b));
+        }
+    }
+    if new.state != "printing" || stall_min == 0 {
+        w.since = None;
+        return None;
+    }
+    // Klipper progress moves continuously, Bambu's is whole % (slow on long prints) so the layer counts too,
+    // GRBL reports no progress but its position moves while cutting.
+    let sig = format!("{:?}{:?}{:?}", new.progress.map(|p| (p * 10.0).round()), new.layer, new.pos);
+    match w.since {
+        Some(t) if sig == w.sig => {
+            let mins = now.duration_since(t).as_secs() / 60;
+            if !w.stall_sent && mins >= u64::from(stall_min) {
+                w.stall_sent = true;
+                return Some(Alert::Stalled(mins));
+            }
+        }
+        _ => {
+            w.sig = sig;
+            w.since = Some(now);
+            w.stall_sent = false;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn walk_away_alerts() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        let st = |state: &str, bed: f64, progress: f64| Status { online: true, state: state.into(), bed: Some(bed), progress: Some(progress), ..Default::default() };
+        let mut w = Watch::default();
+        let run = st("printing", 60.0, 10.0);
+        assert_eq!(watch(&mut w, &st("idle", 60.0, 0.0), &run, t0, 35, 30), None);
+        assert_eq!(watch(&mut w, &run, &run, at(29), 35, 30), None);
+        assert_eq!(watch(&mut w, &run, &run, at(31), 35, 30), Some(Alert::Stalled(31)));
+        assert_eq!(watch(&mut w, &run, &run, at(90), 35, 30), None); // once per stall
+        let done = st("done", 50.0, 100.0);
+        assert_eq!(watch(&mut w, &run, &done, at(91), 35, 30), None);
+        assert_eq!(watch(&mut w, &done, &st("done", 34.0, 100.0), at(100), 35, 30), Some(Alert::BedCool(34.0)));
+        assert_eq!(watch(&mut w, &done, &st("done", 30.0, 100.0), at(101), 35, 30), None); // once
+
+        // Unheated bed (e.g. PLA on a cold plate): no cool-down alert.
+        let mut w = Watch::default();
+        let cold = st("printing", 25.0, 10.0);
+        watch(&mut w, &st("idle", 25.0, 0.0), &cold, t0, 35, 30);
+        assert_eq!(watch(&mut w, &cold, &st("done", 24.0, 100.0), at(5), 35, 30), None);
+    }
+
     #[test]
     fn rules() {
         assert_eq!(events("idle", "printing"), [Event::Start]);

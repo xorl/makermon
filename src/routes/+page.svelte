@@ -35,14 +35,14 @@
   let confirming = $state<string | null>(null);
   let discordSet = $state(false);
   let discordUrl = $state('');
-  let milestones = $state<number[]>([100]);
-  let notifyOn = $state(true);
-  let discordOn = $state(true);
-  let trayOn = $state(false);
+  // Mirrors Settings in lib.rs; always saved whole.
+  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, milestones: [100] });
+  const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
   let extraMark = $state<number | null>(null);
-  const marks = $derived([...new Set([25, 50, 75, 100, ...milestones])].sort((a, b) => a - b));
+  const marks = $derived([...new Set([25, 50, 75, 100, ...cfg.milestones])].sort((a, b) => a - b));
   let msg = $state('');
   let rain: HTMLCanvasElement;
   // drilldown
@@ -70,8 +70,8 @@
     invoke<Device[]>('list_devices').then((d) => (devices = d));
     invoke<Status[]>('statuses').then((s) => s.forEach((x) => (status[x.id] = x)));
     invoke<boolean>('discord_configured').then((v) => (discordSet = v));
-    invoke<{ notify: boolean; discord: boolean; tray: boolean; milestones: number[] }>('get_settings').then((s) => {
-      milestones = s.milestones; notifyOn = s.notify; discordOn = s.discord; trayOn = s.tray;
+    invoke<Settings>('get_settings').then((s) => {
+      cfg = s;
       alertMode = !s.notify ? 'off' : s.milestones.join() === '100' ? 'finish' : 'custom';
     });
     const unlisten = [
@@ -209,20 +209,22 @@
     } catch (e) { fail(e); }
   }
 
-  async function saveSettings(notify: boolean, next: number[], discord = discordOn, tray = trayOn) {
+  async function saveSettings(patch: Partial<Settings>) {
+    const next = { ...cfg, ...patch };
+    next.milestones = [...new Set(next.milestones)].sort((a, b) => a - b);
     try {
-      await invoke('set_settings', { settings: { notify, discord, tray, milestones: next } });
-      notifyOn = notify; discordOn = discord; trayOn = tray; milestones = [...new Set(next)].sort((a, b) => a - b);
+      await invoke('set_settings', { settings: next });
+      cfg = next;
     } catch (e) { fail(e); }
   }
-  const setMilestones = (next: number[]) => saveSettings(notifyOn, next);
+  const setMilestones = (milestones: number[]) => saveSettings({ milestones });
   function setMode(m: typeof alertMode) {
     alertMode = m;
-    if (m === 'off') saveSettings(false, milestones);
-    else if (m === 'finish') saveSettings(true, [100]);
-    else saveSettings(true, milestones.join() === '100' ? [25, 50, 75, 100] : milestones);
+    if (m === 'off') saveSettings({ notify: false });
+    else if (m === 'finish') saveSettings({ notify: true, milestones: [100] });
+    else saveSettings({ notify: true, milestones: cfg.milestones.join() === '100' ? [25, 50, 75, 100] : cfg.milestones });
   }
-  const toggleMark = (m: number) => setMilestones(milestones.includes(m) ? milestones.filter((x) => x !== m) : [...milestones, m]);
+  const toggleMark = (m: number) => setMilestones(cfg.milestones.includes(m) ? cfg.milestones.filter((x) => x !== m) : [...cfg.milestones, m]);
 
   // ---------- formatting ----------
 
@@ -558,9 +560,9 @@
           <p class="dim">notify when a print crosses these marks. 100% = the "finished" alert. Printers only: GRBL streams report no progress.</p>
           <div class="row marks">
             {#each marks as m (m)}
-              <label><input type="checkbox" checked={milestones.includes(m)} onchange={() => toggleMark(m)} /> {m}%</label>
+              <label><input type="checkbox" checked={cfg.milestones.includes(m)} onchange={() => toggleMark(m)} /> {m}%</label>
             {/each}
-            <form class="row" onsubmit={(e) => { e.preventDefault(); if (extraMark) setMilestones([...milestones, extraMark]); extraMark = null; }}>
+            <form class="row" onsubmit={(e) => { e.preventDefault(); if (extraMark) setMilestones([...cfg.milestones, extraMark]); extraMark = null; }}>
               <input type="number" min="1" max="100" bind:value={extraMark} placeholder="%" aria-label="Add a custom progress mark" />
               <button type="submit" disabled={!extraMark || extraMark < 1 || extraMark > 100}>[ add ]</button>
             </form>
@@ -570,7 +572,7 @@
         <p class="dim">also post the same alerts to a Discord channel. The webhook URL is kept in the system keychain.</p>
         {#if discordSet}
           <div class="row">
-            <label><input type="checkbox" checked={discordOn} disabled={!notifyOn} onchange={() => saveSettings(notifyOn, milestones, !discordOn)} /> post alerts to discord {#if !notifyOn}<span class="dim">(notifications disabled)</span>{/if}</label>
+            <label><input type="checkbox" checked={cfg.discord} disabled={!cfg.notify} onchange={() => saveSettings({ discord: !cfg.discord })} /> post alerts to discord {#if !cfg.notify}<span class="dim">(notifications disabled)</span>{/if}</label>
             <button class="danger" onclick={() => saveDiscord(null)}>[ rm webhook ]</button>
           </div>
         {:else}
@@ -583,9 +585,19 @@
       </section>
 
       <section class="panel">
+        <h2>// tray</h2>
+        <p class="dim">device status, % and time left in the {isMac ? 'menu bar' : 'system tray'}, with Show and Quit.</p>
+        <div class="checks">
+          <label><input type="checkbox" checked={cfg.tray} onchange={() => saveSettings({ tray: !cfg.tray })} /> show tray icon</label>
+          <label><input type="checkbox" checked={cfg.close_to_tray} disabled={!cfg.tray} onchange={() => saveSettings({ close_to_tray: !cfg.close_to_tray })} /> closing the window keeps MakerMon running in the tray <span class="dim">(quit from the tray)</span></label>
+          {#if isMac}
+            <label><input type="checkbox" checked={cfg.hide_dock} disabled={!cfg.tray} onchange={() => saveSettings({ hide_dock: !cfg.hide_dock })} /> hide the Dock icon</label>
+          {/if}
+        </div>
+      </section>
+
+      <section class="panel">
         <h2>// appearance</h2>
-        <label class="row"><span><input type="checkbox" checked={trayOn} onchange={() => saveSettings(notifyOn, milestones, discordOn, !trayOn)} /> tray icon</span>
-          <span class="dim">device status in the menu bar / system tray. Hides the Dock icon on macOS; closing the window keeps MakerMon running (quit from the tray).</span></label>
         <div class="themes" role="radiogroup" aria-label="Theme">
           {#each THEMES as [id, name]}
             <!-- each swatch renders in its own theme's variables -->
@@ -666,6 +678,7 @@
   .title { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; }
   h2 { margin: 0 0 .5rem; font-size: 1rem; color: var(--fg); letter-spacing: .04em; }
   h3 { margin: .8rem 0 0; font-size: .85rem; color: var(--accent); }
+  .checks { display: grid; gap: .4rem; }
   .marks { justify-content: flex-start; flex-wrap: wrap; border: 0; }
   .marks input[type='number'] { width: 5rem; }
   dl { display: grid; grid-template-columns: 3.5rem 1fr; gap: .15rem .5rem; margin: 0; font-size: .9rem; }

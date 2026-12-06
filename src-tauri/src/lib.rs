@@ -68,14 +68,18 @@ struct Settings {
     notify: bool,
     /// Also post job alerts to the Discord webhook (when one is stored). Only applies while `notify` is on.
     discord: bool,
-    /// Menu-bar/tray icon. On macOS it also hides the Dock icon; closing the window keeps the app running.
+    /// Menu-bar/tray icon.
     tray: bool,
+    /// macOS: drop the Dock icon while the tray is on.
+    hide_dock: bool,
+    /// The close button hides the window to the tray instead of quitting (only while the tray is on).
+    close_to_tray: bool,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, tray: false, milestones: vec![100] }
+        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, milestones: vec![100] }
     }
 }
 
@@ -353,10 +357,10 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     let path = settings_path(&app)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
-    let tray = settings.tray;
-    let was = std::mem::replace(&mut *app.state::<Mon>().settings.lock().unwrap(), settings).tray;
-    if was != tray {
-        tray::apply(&app, tray);
+    let (tray, dock) = (settings.tray, settings.hide_dock);
+    let was = std::mem::replace(&mut *app.state::<Mon>().settings.lock().unwrap(), settings);
+    if (was.tray, was.hide_dock) != (tray, dock) {
+        tray::apply(&app, tray, dock);
     }
     Ok(())
 }
@@ -401,9 +405,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|w, e| {
-            // With the tray on, the close button hides the window; Quit lives in the tray menu.
+            // Close-to-tray: the close button hides the window; Quit lives in the tray menu.
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                if w.state::<Mon>().settings.lock().unwrap().tray {
+                let s = w.state::<Mon>().settings.lock().unwrap().clone();
+                if s.tray && s.close_to_tray {
                     api.prevent_close();
                     let _ = w.hide();
                 }
@@ -414,6 +419,13 @@ pub fn run() {
             control, snapshot, camera_start, camera_stop, discord_configured, set_discord, test_notify,
             get_settings, set_settings
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, _e| {
+            // macOS: clicking the Dock icon brings a hidden (closed-to-tray) window back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _e {
+                tray::show(_app);
+            }
+        });
 }

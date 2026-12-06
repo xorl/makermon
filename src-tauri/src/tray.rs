@@ -1,5 +1,5 @@
 //! Menu-bar (macOS) / system-tray (Windows) icon: one line per device, Show, Quit.
-//! With the tray on, macOS drops the Dock icon and closing the window only hides it.
+//! Optional: hide the macOS Dock icon, and close-to-tray (see Settings in lib.rs).
 
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -36,18 +36,20 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    let on = app.state::<Mon>().settings.lock().unwrap().tray;
-    apply(app, on);
+    let s = app.state::<Mon>().settings.lock().unwrap().clone();
+    apply(app, s.tray, s.hide_dock);
     Ok(())
 }
 
 /// Show/hide the tray and, on macOS, the Dock icon.
-pub fn apply(app: &AppHandle, on: bool) {
+pub fn apply(app: &AppHandle, on: bool, hide_dock: bool) {
     if let Some(t) = app.tray_by_id(ID) {
         let _ = t.set_visible(on);
     }
     #[cfg(target_os = "macos")]
-    let _ = app.set_activation_policy(if on { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Regular });
+    let _ = app.set_activation_policy(if on && hide_dock { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Regular });
+    #[cfg(not(target_os = "macos"))]
+    let _ = hide_dock;
     if !on {
         show(app); // never leave the user with a hidden window and no tray to bring it back
     }

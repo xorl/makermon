@@ -27,6 +27,12 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_menu_event(|app, e| match e.id().as_ref() {
             "quit" => app.exit(0),
+            "update" if app.state::<Mon>().update.lock().unwrap().is_some() => {
+                if let Err(e) = crate::open_release(app.clone()) {
+                    eprintln!("open release: {e}");
+                }
+            }
+            "update" => crate::check_from_tray(app),
             "toggle" if visible(app) => hide(app),
             "toggle" => show(app),
             id => {
@@ -107,7 +113,8 @@ pub fn refresh(app: &AppHandle) {
             .map(|p| format!("{p:.0}%"))
             .collect()
     };
-    let key = format!("{rows:?}{title:?}{shown}");
+    let update = mon.update.lock().unwrap().clone().map(|u| u.0);
+    let key = format!("{rows:?}{title:?}{shown}{update:?}");
     if *mon.tray_key.lock().unwrap() == key {
         return;
     }
@@ -122,6 +129,8 @@ pub fn refresh(app: &AppHandle) {
         }
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         menu.append(&MenuItem::with_id(app, "toggle", if shown { "Hide MakerMon" } else { "Show MakerMon" }, true, None::<&str>)?)?;
+        let label = update.as_ref().map_or("Check for Updates…".to_string(), |t| format!("Download MakerMon {t}…"));
+        menu.append(&MenuItem::with_id(app, "update", label, true, None::<&str>)?)?;
         menu.append(&MenuItem::with_id(app, "quit", "Quit MakerMon", true, None::<&str>)?)?;
         Ok(menu)
     };

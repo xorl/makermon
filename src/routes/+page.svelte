@@ -25,6 +25,7 @@
 
   let tab = $state<'dash' | 'config'>('dash');
   let theme = $state(document.documentElement.dataset.theme || 'matrix');
+  let scanlines = $state(localStorage.getItem('scanlines') === '1'); // CRT lines over camera images; off = clean picture
   let devices = $state<Device[]>([]);
   let status = $state<Record<string, Status>>({});
   let thumbs = $state<Record<string, string>>({}); // id -> blob URL of last snapshot
@@ -42,8 +43,8 @@
   let discordSet = $state(false);
   let discordUrl = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
-  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, milestones: [100] });
+  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -71,6 +72,8 @@
   const EVENTS = { start: 'job starts', end: 'job ends (any reason)', alarm: 'job fails / alarm' } as const;
   const PLUGS = { shelly: 'Shelly (Gen2/3/4, Plus, Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
   let gridLive = $state(false);
+  let update = $state<{ version: string; current: string } | null>(null);
+  let updateHidden = $state(false);
   const PRESETS: [string, number, number][] = [['PLA', 210, 60], ['PETG', 240, 80], ['ABS', 255, 100], ['off', 0, 0]];
 
   const fail = (e: unknown) => (msg = String(e));
@@ -81,11 +84,13 @@
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('theme', theme);
   });
+  $effect(() => localStorage.setItem('scanlines', scanlines ? '1' : '0'));
 
   onMount(() => {
     invoke<Device[]>('list_devices').then((d) => (devices = d));
     invoke<Status[]>('statuses').then((s) => s.forEach((x) => (status[x.id] = x)));
     loadShops();
+    invoke<typeof update>('update_info').then((u) => (update = u));
     invoke<boolean>('discord_configured').then((v) => (discordSet = v));
     invoke<Settings>('get_settings').then((s) => {
       cfg = s;
@@ -96,6 +101,7 @@
         const d = devices.find((x) => x.id === e.payload);
         if (d) { tab = 'dash'; open(d); }
       }),
+      listen<{ version: string; current: string }>('update', (e) => (update = e.payload)),
       listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
       listen<{ id: string; error: string; attempt: number; of: number; wait: number }>('camera_retry', (e) => {
         const { id, error, attempt, of, wait } = e.payload;
@@ -241,6 +247,14 @@
   }
 
   // ---------- workshop extras ----------
+
+  async function checkNow() {
+    try {
+      const v = await invoke<string | null>('check_now');
+      msg = v ? `MakerMon ${v} is available` : 'MakerMon is up to date';
+      if (v) updateHidden = false;
+    } catch (e) { fail(e); }
+  }
 
   const loadShops = () => invoke<Record<string, Shop>>('get_shop').then((s) => (shops = s)).catch(fail);
   const shopOf = (id: string): Shop => shops[id] ?? { hours: 0, tasks: [], macros: [], plugs: [] };
@@ -388,7 +402,7 @@
 
 <canvas bind:this={rain} class="rain" aria-hidden="true"></canvas>
 
-<div class="shell">
+<div class="shell" class:scanlines>
   <header>
     <div class="brand"><span class="prompt">&gt;_</span> MAKERMON<span class="cursor">█</span></div>
     <div class="tabs" role="tablist" aria-label="Sections">
@@ -400,6 +414,10 @@
     </div>
   </header>
 
+  {#if update && !updateHidden}
+    <p class="msg"><span>&gt; MakerMon {update.version} is available <span class="dim">(you have {update.current})</span></span>
+      <span><button class="link" onclick={() => invoke('open_release').catch(fail)}>[ download ]</button> <button class="link" onclick={() => (updateHidden = true)} aria-label="Dismiss">[x]</button></span></p>
+  {/if}
   {#if msg}
     <p class="msg" role="alert"><span>&gt; {msg}</span><button class="link" onclick={() => (msg = '')} aria-label="Dismiss">[x]</button></p>
   {/if}
@@ -822,6 +840,21 @@
       </section>
 
       <section class="panel">
+        <h2>// updates</h2>
+        <p class="dim">MakerMon looks for a newer published release on GitHub. It only tells you; nothing is installed automatically. Also in the {isMac ? 'menu bar' : 'tray'} menu.</p>
+        <div class="checks">
+          <label><input type="checkbox" checked={cfg.check_updates} onchange={() => saveSettings({ check_updates: !cfg.check_updates })} /> check automatically <span class="dim">(30 s after launch, then once a day)</span></label>
+        </div>
+        {#if update}
+          <p>MakerMon {update.version} is available <span class="dim">(you have {update.current})</span></p>
+        {/if}
+        <div class="btns">
+          <button onclick={checkNow}>[ check now ]</button>
+          {#if update}<button onclick={() => invoke('open_release').catch(fail)}>[ download {update.version} ]</button>{/if}
+        </div>
+      </section>
+
+      <section class="panel">
         <h2>// appearance</h2>
         <div class="themes" role="radiogroup" aria-label="Theme">
           {#each THEMES as [id, name]}
@@ -832,6 +865,7 @@
             </button>
           {/each}
         </div>
+        <label><input type="checkbox" bind:checked={scanlines} /> CRT scanlines over camera images and snapshots <span class="dim">(off = clean picture)</span></label>
       </section>
     </div>
   {/if}
@@ -886,7 +920,7 @@
 
   .thumb { position: relative; aspect-ratio: 16 / 9; border-bottom: 1px solid var(--line); background: var(--bg); overflow: hidden; }
   .thumb img, .thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .thumb::after { /* scanlines */
+  .scanlines .thumb::after { /* optional CRT effect, Config → appearance */
     content: ''; position: absolute; inset: 0; pointer-events: none;
     background: repeating-linear-gradient(transparent 0 2px, rgb(0 0 0 / .18) 2px 3px);
   }

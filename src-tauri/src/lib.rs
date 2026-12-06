@@ -64,6 +64,8 @@ struct Mon {
     shop: Mutex<HashMap<String, shop::Shop>>,
     /// When each device's last status arrived, to add up run hours.
     seen: Mutex<HashMap<String, std::time::Instant>>,
+    /// Newer GitHub release found by the update check: (version tag, release page URL).
+    update: Mutex<Option<(String, String)>>,
     http: reqwest::Client,
 }
 
@@ -85,12 +87,16 @@ struct Settings {
     autostart: bool,
     /// Open hidden in the tray (or minimized when the tray is off) instead of showing the window.
     start_minimized: bool,
+    /// Look for a newer GitHub release at launch and then once a day.
+    check_updates: bool,
+    /// Release tag already announced with a notification, so each release notifies once.
+    notified_release: String,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, milestones: vec![100] }
+        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), milestones: vec![100] }
     }
 }
 
@@ -170,6 +176,11 @@ fn save_shop(app: &AppHandle) -> Result<(), String> {
     let path = shop_path(app)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(path, json).map_err(|e| e.to_string())
+}
+fn write_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
+    let path = settings_path(app)?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(path, serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
 }
 fn save(app: &AppHandle) -> Result<(), String> {
     let path = devices_path(app)?;
@@ -295,6 +306,102 @@ async fn discord(http: &reqwest::Client, hook: &str, title: &str, body: &str) ->
         .and_then(|r| r.error_for_status())
         .map(drop)
         .map_err(|e| format!("Discord: {e}"))
+}
+
+// ---------- release check ----------
+
+const REPO: &str = "xorl/makermon";
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// "v0.2.0" vs "0.1.9" → true. Numeric major.minor.patch; anything after '-' is ignored.
+fn newer(tag: &str, current: &str) -> bool {
+    let v = |s: &str| s.trim_start_matches('v').split(['.', '-']).take(3).map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    v(tag) > v(current)
+}
+
+/// Once shortly after launch, then once a day (of awake time). Only reads GitHub's public "latest release":
+/// drafts and pre-releases are skipped, and nothing about the user is sent besides the app version in the User-Agent.
+async fn update_loop(app: AppHandle) {
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await; // let the monitors connect first
+    loop {
+        if app.state::<Mon>().settings.lock().unwrap().check_updates {
+            if let Err(e) = check_update(&app).await {
+                eprintln!("update check: {e}"); // offline, rate-limited or private repo: try again tomorrow
+            }
+        }
+        tokio::time::sleep(UPDATE_EVERY).await;
+    }
+}
+
+async fn check_update(app: &AppHandle) -> Result<(), String> {
+    let current = app.package_info().version.to_string();
+    let mon = app.state::<Mon>();
+    let r = mon.http.get(format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .header("User-Agent", format!("MakerMon/{current}"))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(15))
+        .send().await.map_err(|e| format!("couldn't reach GitHub: {e}"))?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("no published release found (the repo is private, or nothing has been published yet)".into());
+    }
+    let r: serde_json::Value = r.error_for_status().map_err(|e| format!("GitHub: {e}"))?
+        .json().await.map_err(|e| e.to_string())?;
+    let (Some(tag), Some(url)) = (r["tag_name"].as_str(), r["html_url"].as_str()) else { return Err("unexpected reply".into()) };
+    if !newer(tag, &current) || !url.starts_with(&format!("https://github.com/{REPO}/releases/")) {
+        return Ok(());
+    }
+    *mon.update.lock().unwrap() = Some((tag.into(), url.into()));
+    tray::refresh(app); // the menu item becomes "Download MakerMon vX"
+    let _ = app.emit("update", serde_json::json!({ "version": tag, "current": current }));
+    let mut s = mon.settings.lock().unwrap().clone();
+    if s.notified_release != tag {
+        let _ = app.notification().builder().title(format!("MakerMon {tag} is available")).body(format!("You have {current}. Open MakerMon to download it.")).show();
+        s.notified_release = tag.into();
+        *mon.settings.lock().unwrap() = s.clone();
+        write_settings(app, &s)?;
+    }
+    Ok(())
+}
+
+/// The "check now" button: Some(tag) when a newer release exists.
+/// Tray menu "Check for Updates…": the window may be hidden, so the answer comes as a notification.
+fn check_from_tray(app: &AppHandle) {
+    let app = app.clone();
+    spawn(async move {
+        let body = match check_update(&app).await {
+            Ok(()) => match app.state::<Mon>().update.lock().unwrap().clone() {
+                Some((tag, _)) => format!("{tag} is available: choose Download in the menu."),
+                None => format!("You're on the latest version ({}).", app.package_info().version),
+            },
+            Err(e) => e,
+        };
+        let _ = app.notification().builder().title("MakerMon updates").body(body).show();
+    });
+}
+
+#[tauri::command]
+async fn check_now(app: AppHandle) -> Result<Option<String>, String> {
+    check_update(&app).await?;
+    Ok(app.state::<Mon>().update.lock().unwrap().clone().map(|u| u.0))
+}
+
+#[tauri::command]
+fn update_info(app: AppHandle) -> Option<serde_json::Value> {
+    let (tag, _) = app.state::<Mon>().update.lock().unwrap().clone()?;
+    Some(serde_json::json!({ "version": tag, "current": app.package_info().version.to_string() }))
+}
+
+/// Opens the release page found by the check (never a URL from the UI) in the default browser.
+#[tauri::command]
+fn open_release(app: AppHandle) -> Result<(), String> {
+    let (_, url) = app.state::<Mon>().update.lock().unwrap().clone().ok_or("no update found")?;
+    #[cfg(target_os = "macos")]
+    let cmd = std::process::Command::new("open").arg(&url).spawn();
+    #[cfg(windows)]
+    let cmd = std::process::Command::new("explorer").arg(&url).spawn();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let cmd = std::process::Command::new("xdg-open").arg(&url).spawn();
+    cmd.map(drop).map_err(|e| e.to_string())
 }
 
 // ---------- commands ----------
@@ -505,9 +612,8 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
         let r = if settings.autostart { al.enable() } else { al.disable() };
         r.map_err(|e| format!("start on login: {e}"))?;
     }
-    let path = settings_path(&app)?;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+    settings.notified_release = app.state::<Mon>().settings.lock().unwrap().notified_release.clone(); // backend-owned
+    write_settings(&app, &settings)?;
     let (tray, dock) = (settings.tray, settings.hide_dock);
     let was = std::mem::replace(&mut *app.state::<Mon>().settings.lock().unwrap(), settings);
     if (was.tray, was.hide_dock) != (tray, dock) {
@@ -592,6 +698,7 @@ pub fn run() {
             }
             *h.state::<Mon>().devices.lock().unwrap() = devices;
             tray::create(&h)?;
+            spawn(update_loop(h.clone()));
             // The window starts invisible (tauri.conf.json), so "start minimized" never flashes it on screen.
             let s = h.state::<Mon>().settings.lock().unwrap().clone();
             match (s.start_minimized, s.tray) {
@@ -624,7 +731,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
-            get_settings, set_settings, get_shop, set_shop, test_plug
+            get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
@@ -635,4 +742,15 @@ pub fn run() {
                 tray::show(_app);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn versions() {
+        assert!(super::newer("v0.2.0", "0.1.9"));
+        assert!(super::newer("v1.0.0", "0.10.0"));
+        assert!(!super::newer("v0.1.0", "0.1.0"));
+        assert!(!super::newer("v0.1.0-beta", "0.1.0"));
+    }
 }

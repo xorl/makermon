@@ -36,6 +36,8 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
 
 **Startup** (same section): **start MakerMon when I log in** adds a login item on macOS (System Settings → General → Login Items) or a startup app on Windows. **start minimized** opens MakerMon in the tray only, or minimized to the Dock/taskbar when the tray is off. If you remove the login item in the OS, the checkbox follows. Turn it on from the installed app, not `npm run tauri dev`, or the login item points at the dev build.
 
+**Updates:** 30 s after launch, and then once a day, MakerMon checks GitHub for a newer published release. Drafts and pre-releases don't count. A new version shows a banner with **download** (it opens the release page) and one notification per release. It doesn't install anything by itself. Config → **updates** has the on/off switch and **check now**; the tray menu has **Check for Updates…**, which changes to **Download MakerMon vX…** once a release is found and answers with a notification. The repo has to be public for the check to see releases; while it's private the check quietly finds nothing.
+
 ## Controls (click a device on the dashboard)
 
 - **Job:** pause / resume / stop (stop asks for a second click). Klipper also has E-STOP.

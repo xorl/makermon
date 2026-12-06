@@ -29,6 +29,9 @@
   let status = $state<Record<string, Status>>({});
   let thumbs = $state<Record<string, string>>({}); // id -> blob URL of last snapshot
   let cams = $state<Record<string, string>>({}); // id -> blob URL of live frame
+  // WebRTC feeds (camera-streamer, e.g. Snapmaker U1): H.264 at full rate instead of MJPEG. Not $state: plain handles.
+  const rtc: Record<string, RTCPeerConnection> = {};
+  let rtcStream = $state<Record<string, MediaStream>>({});
   let camNote = $state<Record<string, string>>({}); // id -> "reconnecting…" while the backend retries
   let camFail = $state<Record<string, { error: string; until: number }>>({}); // id -> gave up; manual retry after `until`
   let now = $state(Date.now());
@@ -121,6 +124,50 @@
     }
   }
 
+  /** WebRTC first for Klipper webcams that offer it; falls back to the MJPEG/snapshot path on any failure. */
+  async function startRtc(id: string) {
+    if ((camFail[id]?.until ?? 0) > Date.now()) return;
+    cams[id] = ''; // marks the feed live for the UI
+    const signal = (body: object) => invoke<any>('webrtc_signal', { id, body });
+    const fallback = () => { closeRtc(id); if (id in cams) { delete cams[id]; startCam(id); } };
+    try {
+      const offer = await signal({ type: 'request', keepAlive: true });
+      if (!(id in cams)) return; // closed while connecting
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      rtc[id] = pc;
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = (e) => { if (e.streams[0]) rtcStream[id] = e.streams[0]; };
+      pc.ondatachannel = (e) => { if (e.channel.label === 'keepalive') e.channel.onmessage = () => e.channel.send('pong'); };
+      pc.onicecandidate = (e) => { if (e.candidate) signal({ type: 'remote_candidate', id: offer.id, candidates: [e.candidate] }).catch(() => {}); };
+      pc.onconnectionstatechange = () => { if (['failed', 'disconnected'].includes(pc.connectionState) && rtc[id] === pc) fallback(); };
+      await pc.setRemoteDescription(offer);
+      await pc.setLocalDescription(await pc.createAnswer());
+      await signal({ type: 'answer', id: offer.id, sdp: pc.localDescription!.sdp });
+    } catch (e) {
+      if (!String(e).includes("isn't WebRTC")) console.warn('webrtc', e);
+      fallback();
+    }
+  }
+  function closeRtc(id: string) {
+    rtc[id]?.close();
+    delete rtc[id];
+    delete rtcStream[id];
+  }
+  /** Svelte action: attach a MediaStream to a <video>. */
+  function stream(v: HTMLVideoElement, ms: MediaStream) {
+    v.srcObject = ms;
+    return { update: (m: MediaStream) => (v.srcObject = m) };
+  }
+  /** Last WebRTC frame becomes the thumbnail, like the MJPEG path. */
+  function grabVideo(id: string) {
+    const v = document.querySelector<HTMLVideoElement>(`video[data-cam="${id}"]`);
+    if (!v?.videoWidth) return;
+    const c = document.createElement('canvas');
+    [c.width, c.height] = [v.videoWidth, v.videoHeight];
+    c.getContext('2d')!.drawImage(v, 0, 0);
+    c.toBlob((b) => b && swap(thumbs, id, URL.createObjectURL(b)), 'image/jpeg', 0.8);
+  }
+
   function startCam(id: string) {
     const ch = new Channel<ArrayBuffer>();
     ch.onmessage = (buf) => {
@@ -136,6 +183,7 @@
 
   function stopCam(id: string) {
     if (!(id in cams)) return;
+    if (rtc[id]) { grabVideo(id); closeRtc(id); }
     invoke('camera_stop', { id });
     if (cams[id]) { swap(thumbs, id, cams[id]); } // last live frame becomes the thumbnail
     delete cams[id];
@@ -147,7 +195,7 @@
   function open(d: Device) {
     selected = d.id; log = []; confirming = null;
     feed = d.kind === 'grbl' ? 1000 : 3000;
-    if (hasCamera(d)) startCam(d.id);
+    if (hasCamera(d)) (d.kind === 'moonraker' ? startRtc : startCam)(d.id);
   }
   function close() {
     if (selected) stopCam(selected);
@@ -303,7 +351,9 @@
 
   {#snippet screen(d: Device, s: Status | undefined, st: string)}
     {@const img = cams[d.id] || thumbs[d.id]}
-    {#if img}
+    {#if rtcStream[d.id]}
+      <video data-cam={d.id} use:stream={rtcStream[d.id]} autoplay muted playsinline aria-label="{d.name} camera"></video>
+    {:else if img}
       <img src={img} alt="{d.name} camera" />
     {:else}
       <div class="placeholder" style="--icon: url({d.kind === 'grbl' ? '/grbl.svg' : '/printer.svg'})"></div>
@@ -356,7 +406,7 @@
               <p class="err">camera gave up: {failed.error}</p>
               <div><button disabled={wait > 0} onclick={() => startCam(d.id)}>{wait > 0 ? `[ retry in ${wait}s ]` : '[ retry camera ]'}</button></div>
             {:else}
-              <div><button onclick={() => (d.id in cams ? stopCam(d.id) : startCam(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
+              <div><button onclick={() => (d.id in cams ? stopCam(d.id) : (d.kind === 'moonraker' ? startRtc : startCam)(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
             {/if}
           {/if}
           {@render stats(d, s, st)}
@@ -616,7 +666,7 @@
           <label><input type="checkbox" checked={cfg.tray} onchange={() => saveSettings({ tray: !cfg.tray })} /> show tray icon</label>
           <label><input type="checkbox" checked={cfg.close_to_tray} disabled={!cfg.tray} onchange={() => saveSettings({ close_to_tray: !cfg.close_to_tray })} /> closing the window keeps MakerMon running in the tray <span class="dim">(quit from the tray)</span></label>
           {#if isMac}
-            <label><input type="checkbox" checked={cfg.hide_dock} disabled={!cfg.tray} onchange={() => saveSettings({ hide_dock: !cfg.hide_dock })} /> hide the Dock icon</label>
+            <label><input type="checkbox" checked={cfg.hide_dock} disabled={!cfg.tray} onchange={() => saveSettings({ hide_dock: !cfg.hide_dock })} /> hide the Dock icon while the window is closed <span class="dim">(it returns with the window, so Cmd+Tab keeps working)</span></label>
           {/if}
         </div>
       </section>
@@ -685,7 +735,7 @@
   .card.printing { box-shadow: var(--glow); }
 
   .thumb { position: relative; aspect-ratio: 16 / 9; border-bottom: 1px solid var(--line); background: var(--bg); overflow: hidden; }
-  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb img, .thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
   .thumb::after { /* scanlines */
     content: ''; position: absolute; inset: 0; pointer-events: none;
     background: repeating-linear-gradient(transparent 0 2px, rgb(0 0 0 / .18) 2px 3px);

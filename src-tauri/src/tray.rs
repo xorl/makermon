@@ -38,19 +38,16 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     let s = app.state::<Mon>().settings.lock().unwrap().clone();
-    apply(app, s.tray, s.hide_dock);
+    apply(app, s.tray);
     Ok(())
 }
 
-/// Show/hide the tray and, on macOS, the Dock icon.
-pub fn apply(app: &AppHandle, on: bool, hide_dock: bool) {
+/// Show/hide the tray; settings are already updated, dock() reads hide_dock from them.
+pub fn apply(app: &AppHandle, on: bool) {
     if let Some(t) = app.tray_by_id(ID) {
         let _ = t.set_visible(on);
     }
-    #[cfg(target_os = "macos")]
-    let _ = app.set_activation_policy(if on && hide_dock { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Regular });
-    #[cfg(not(target_os = "macos"))]
-    let _ = hide_dock;
+    dock(app, visible(app));
     if !on {
         show(app); // never leave the user with a hidden window and no tray to bring it back
     }
@@ -58,7 +55,21 @@ pub fn apply(app: &AppHandle, on: bool, hide_dock: bool) {
     refresh(app);
 }
 
+/// macOS drops Dock-less ("accessory") apps from Cmd+Tab too, so "hide Dock icon" only applies while
+/// the window is hidden: showing the window brings the Dock icon and Cmd+Tab back.
+fn dock(app: &AppHandle, shown: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let s = app.state::<Mon>().settings.lock().unwrap().clone();
+        let accessory = s.tray && s.hide_dock && !shown;
+        let _ = app.set_activation_policy(if accessory { tauri::ActivationPolicy::Accessory } else { tauri::ActivationPolicy::Regular });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, shown);
+}
+
 pub fn show(app: &AppHandle) {
+    dock(app, true);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
@@ -71,6 +82,7 @@ pub fn hide(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
+    dock(app, false);
     refresh(app);
 }
 

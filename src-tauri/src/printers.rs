@@ -161,9 +161,20 @@ pub async fn bambu_camera(host: &str, code: &str, mut on_frame: impl FnMut(Vec<u
         b.resize(32, 0);
         auth.extend(b);
     }
-    tls.write_all(&auth).await?;
+    // The P1S serves ONE camera viewer: with OrcaSlicer/Bambu Studio/Handy watching, it drops us right after TLS.
+    let busy = |e: io::Error| match e.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof => io::Error::other(
+            "camera busy: the P1S allows one viewer at a time. Close the camera in OrcaSlicer / Bambu Studio / Bambu Handy",
+        ),
+        _ => e,
+    };
+    tls.write_all(&auth).await.map_err(busy)?;
+    let mut first = true;
     loop {
-        if !on_frame(read_frame(&mut tls).await?) {
+        let frame = read_frame(&mut tls).await;
+        let frame = if first { frame.map_err(busy)? } else { frame? };
+        first = false;
+        if !on_frame(frame) {
             return Ok(());
         }
     }
@@ -288,8 +299,39 @@ fn moonraker_status(id: &str, name: &str, s: &Value) -> Status {
 
 /// Uses the first webcam configured in Fluidd/Moonraker.
 /// ponytail: ~1 fps snapshot polling; parse the MJPEG stream_url instead if you want smooth video.
-/// `live`: prefer Fluidd's MJPEG stream_url (full frame rate); otherwise the snapshot_url (one-off thumbnails).
-pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option<&str>, live: bool, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+/// `live`: prefer a full-frame-rate MJPEG stream; otherwise the snapshot_url (one-off thumbnails).
+/// Candidates are tried in order until one delivers a frame.
+pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option<&str>, live: bool, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+    let (cam, web) = moonraker_webcam(http, url, api_key).await?;
+    let url = |k: &str| cam[k].as_str().filter(|s| !s.is_empty()).and_then(|s| web.join(s).ok());
+    let (stream, snap) = (url("stream_url"), url("snapshot_url"));
+    let mut tries: Vec<reqwest::Url> = Vec::new();
+    if live {
+        // WebRTC stream_urls (camera-streamer, e.g. the Snapmaker U1) are an HTML player page, not video;
+        // camera-streamer serves the same feed as MJPEG next to it at stream.mjpg.
+        match &stream {
+            Some(s) if s.as_str().contains("webrtc") || cam["service"].as_str().is_some_and(|v| v.contains("webrtc")) => {
+                tries.extend(s.join("stream.mjpg").ok());
+            }
+            Some(s) => tries.push(s.clone()),
+            None => {}
+        }
+    }
+    tries.extend(snap);
+    let mut last = "webcam has no snapshot or stream URL".to_string();
+    for u in tries {
+        let mut got = false;
+        match http_camera(http, u.clone(), |f| { got = true; on_frame(f) }).await {
+            Err(e) if !got => last = format!("{e} ({u})"), // never produced a frame: try the next URL
+            r => return r,
+        }
+    }
+    Err(last)
+}
+
+/// First enabled Fluidd webcam, plus the web UI base its relative URLs resolve against
+/// (port 80, not Moonraker's port).
+async fn moonraker_webcam(http: &reqwest::Client, url: &str, api_key: Option<&str>) -> Result<(Value, reqwest::Url), String> {
     let base = url.trim_end_matches('/');
     let v = get_json(http, &format!("{base}/server/webcams/list"), api_key).await?;
     let cam = v["result"]["webcams"]
@@ -297,14 +339,21 @@ pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option
         .into_iter()
         .flatten()
         .find(|w| w["enabled"].as_bool() != Some(false))
+        .cloned()
         .ok_or("no webcam configured in Fluidd")?;
-    let field = |k: &str| cam[k].as_str().filter(|s| !s.is_empty());
-    let src = if live { field("stream_url").or(field("snapshot_url")) } else { field("snapshot_url").or(field("stream_url")) };
-    let src = src.ok_or("webcam has no snapshot or stream URL")?;
-    // Relative URLs are served by the web UI (port 80), not Moonraker's port.
     let mut web = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
     let _ = web.set_port(None);
-    http_camera(http, web.join(src).map_err(|e| e.to_string())?, on_frame).await
+    Ok((cam, web))
+}
+
+/// Relay one camera-streamer WebRTC signaling message (request / answer / remote_candidate) and return its reply.
+/// The webview can't POST to the printer itself: camera-streamer sends no CORS headers.
+pub async fn moonraker_webrtc(http: &reqwest::Client, url: &str, api_key: Option<&str>, body: &Value) -> Result<Value, String> {
+    let (cam, web) = moonraker_webcam(http, url, api_key).await?;
+    let stream = cam["stream_url"].as_str().filter(|s| s.contains("webrtc") || cam["service"].as_str().is_some_and(|v| v.contains("webrtc")));
+    let target = web.join(stream.ok_or("webcam isn't WebRTC")?).map_err(|e| e.to_string())?;
+    let r = http.post(target).json(body).timeout(Duration::from_secs(10)).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+    r.json().await.map_err(|e| e.to_string())
 }
 
 /// Any HTTP camera: an MJPEG stream (multipart/x-mixed-replace) is read at its full frame rate;
@@ -317,7 +366,10 @@ pub async fn http_camera(http: &reqwest::Client, url: reqwest::Url, mut on_frame
         let mut r = timeout(STALL, http.get(url.clone()).send()).await.map_err(timed_out)?
             .and_then(|r| r.error_for_status())
             .map_err(|e| e.to_string())?;
-        let ct = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let ct = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        if !ct.starts_with("multipart/") && !ct.starts_with("image/") && !ct.is_empty() {
+            return Err(format!("not a camera image or MJPEG stream (got {ct})"));
+        }
         if ct.starts_with("multipart/") {
             let mut buf = Vec::new();
             loop {
@@ -729,3 +781,4 @@ mod tests {
         assert_eq!(transition("printing", "alarm"), Some("raised an alarm"));
     }
 }
+

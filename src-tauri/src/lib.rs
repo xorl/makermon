@@ -363,6 +363,18 @@ fn camera_start(app: AppHandle, id: String, frames: Channel<Response>) -> Result
     Ok(())
 }
 
+/// WebRTC signaling relay for camera-streamer webcams (Klipper/Fluidd, e.g. the Snapmaker U1).
+#[tauri::command]
+async fn webrtc_signal(app: AppHandle, id: String, mut body: serde_json::Value) -> Result<serde_json::Value, String> {
+    let mon = app.state::<Mon>();
+    let dev = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
+    let Device::Moonraker { url, .. } = dev else { return Err("webcam isn't WebRTC".into()) };
+    if body["type"] == "request" {
+        body["iceServers"] = serde_json::json!([]); // LAN only: no public STUN server
+    }
+    printers::moonraker_webrtc(&mon.http, &url, get_secret(&device_key(&id)).as_deref(), &body).await
+}
+
 #[tauri::command]
 fn camera_stop(mon: State<Mon>, id: String) {
     if let Some(t) = mon.cams.lock().unwrap().remove(&id) {
@@ -424,7 +436,7 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     let (tray, dock) = (settings.tray, settings.hide_dock);
     let was = std::mem::replace(&mut *app.state::<Mon>().settings.lock().unwrap(), settings);
     if (was.tray, was.hide_dock) != (tray, dock) {
-        tray::apply(&app, tray, dock);
+        tray::apply(&app, tray);
     }
     Ok(())
 }
@@ -487,7 +499,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,
-            control, snapshot, camera_start, camera_stop, discord_configured, set_discord, test_notify,
+            control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
             get_settings, set_settings
         ])
         .build(tauri::generate_context!())

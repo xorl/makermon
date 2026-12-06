@@ -25,7 +25,7 @@
   ];
   const THUMB_EVERY = 20_000; // ms between dashboard thumbnail grabs
 
-  let tab = $state<'dash' | 'history' | 'config'>('dash');
+  let tab = $state<'dash' | 'projects' | 'history' | 'config'>('dash');
   let theme = $state(document.documentElement.dataset.theme || 'vesper');
   let scanlines = $state(localStorage.getItem('scanlines') === '1'); // CRT lines over camera images; off = clean picture
   let devices = $state<Device[]>([]);
@@ -82,7 +82,18 @@
   const PLUGS = { shelly: 'Shelly (Gen2/3/4, Plus, Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
   let gridLive = $state(false);
   // Job history (history.jsonl): one record per finished job.
-  type Job = { device: string; name: string; file: string; start: number; end: number; run_s: number; result: string; partial: boolean };
+  type Job = { device: string; name: string; file: string; start: number; end: number; run_s: number; result: string; partial: boolean; project?: string };
+  // Projects (projects.rs): file lists that finished jobs count toward, matched by file name.
+  type Part = { file: string; qty: number; per: number; done: number };
+  type Project = { id: string; name: string; created: number; active: boolean; parts: Part[]; sheet?: string | null };
+  type SheetState = { name?: string | null; error?: string | null; sent?: number | null };
+  type Projects = { projects: Project[]; sheets: Record<string, SheetState>; pending: Record<string, number> };
+  let pv = $state<Projects>({ projects: [], sheets: {}, pending: {} });
+  let pEdit = $state<{ id: string | null; name: string; list: string; active: boolean } | null>(null);
+  let sheetFor = $state<string | null>(null); // project whose sheet setup is open
+  let sheetUrl = $state('');
+  let linking = $state(false);
+  let scriptText = $state<string | null>(null); // shown to copy by hand when the clipboard is unavailable
   let jobs = $state<Job[]>([]);
   let hDev = $state('all');
   let hDays = $state(30);
@@ -107,6 +118,7 @@
     loadShops();
     invoke<typeof update>('update_info').then((u) => (update = u));
     invoke<boolean>('discord_configured').then((v) => (discordSet = v));
+    invoke<Projects>('projects').then((v) => (pv = v)).catch(fail);
     invoke<boolean>('ffmpeg_available').then((v) => (ffmpegOk = v));
     invoke<Settings>('get_settings').then((s) => {
       cfg = s;
@@ -119,6 +131,7 @@
       }),
       listen<{ version: string; current: string }>('update', (e) => (update = e.payload)),
       listen<Job>('job', (e) => (jobs = [...jobs, e.payload])),
+      listen<Projects>('projects', (e) => (pv = e.payload)),
       listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
       listen<{ id: string; error: string; attempt: number; of: number; wait: number }>('camera_retry', (e) => {
         const { id, error, attempt, of, wait } = e.payload;
@@ -362,6 +375,50 @@
     try { await invoke('clear_history'); jobs = []; msg = 'job history cleared'; } catch (e) { fail(e); }
   }
 
+  // ---------- projects ----------
+
+  const listText = (p: Project) => p.parts.map((x) => [x.file, x.qty, x.per, x.done].join(', ')).join('\n');
+  const pTotals = (p: Project) => {
+    const qty = p.parts.reduce((a, x) => a + x.qty, 0);
+    const done = p.parts.reduce((a, x) => a + Math.min(x.done, x.qty), 0);
+    return { qty, done, left: p.parts.filter((x) => x.done < x.qty).length, pct: qty ? (done / qty) * 100 : 0 };
+  };
+  const pComplete = (p: Project) => p.parts.length > 0 && p.parts.every((x) => x.done >= x.qty);
+  // Taking jobs first, then oldest first: the order jobs fill them in.
+  const pSorted = $derived([...pv.projects].sort((a, b) => Number(b.active) - Number(a.active) || a.created - b.created));
+  const projectName = (id?: string) => pv.projects.find((p) => p.id === id)?.name;
+  function editProject(p?: Project) {
+    pEdit = p ? { id: p.id, name: p.name, list: listText(p), active: p.active } : { id: null, name: '', list: '', active: true };
+    sheetFor = null;
+  }
+  async function saveProject() {
+    if (!pEdit) return;
+    try { pv = await invoke<Projects>('save_project', { ...pEdit }); pEdit = null; } catch (e) { fail(e); }
+  }
+  async function removeProject(id: string) {
+    try { pv = await invoke<Projects>('remove_project', { id }); pEdit = null; } catch (e) { fail(e); }
+  }
+  function openSheet(id: string) {
+    sheetFor = sheetFor === id ? null : id;
+    sheetUrl = ''; scriptText = null; pEdit = null;
+  }
+  async function copyScript(id: string) {
+    try {
+      const text = await invoke<string>('sheet_script', { id });
+      try { await navigator.clipboard.writeText(text); scriptText = null; msg = 'setup script copied'; } catch { scriptText = text; }
+    } catch (e) { fail(e); }
+  }
+  async function linkSheet(id: string, url: string | null) {
+    linking = true;
+    try {
+      pv = await invoke<Projects>('link_sheet', { id, url });
+      sheetUrl = ''; scriptText = null;
+      if (url) sheetFor = null;
+    } catch (e) { fail(e); }
+    linking = false;
+  }
+  const clock = (t: number) => new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
   const loadShops = () => invoke<Record<string, Shop>>('get_shop').then((s) => (shops = s)).catch(fail);
   const shopOf = (id: string): Shop => shops[id] ?? { hours: 0, tasks: [], macros: [], plugs: [] };
   const dueTasks = (id: string) => shopOf(id).tasks.filter((t) => shopOf(id).hours - t.last >= t.every);
@@ -531,6 +588,7 @@
     <div class="brand"><span class="prompt">&gt;_</span> MAKERMON<span class="cursor">█</span></div>
     <div class="tabs" role="tablist" aria-label="Sections">
       <button role="tab" aria-selected={tab === 'dash'} onclick={() => goTab('dash')}>[ DASHBOARD ]</button>
+      <button role="tab" aria-selected={tab === 'projects'} onclick={() => goTab('projects')}>[ PROJECTS ]</button>
       <button role="tab" aria-selected={tab === 'history'} onclick={() => { goTab('history'); loadHistory(); }}>[ HISTORY ]</button>
       <button role="tab" aria-selected={tab === 'config'} onclick={() => goTab('config')}>[ CONFIG ]</button>
     </div>
@@ -889,6 +947,57 @@
         </div>
       {/each}
     </div>
+  {:else if tab === 'projects'}
+    <div class="history" role="tabpanel">
+      <div class="gridbar">
+        <span class="dim">finished jobs count toward the project that lists their file, oldest project first</span>
+        <span class="spacer"></span>
+        <button onclick={() => editProject()} disabled={pEdit?.id === null}>[ + new project ]</button>
+      </div>
+      {#if pEdit?.id === null}<section class="panel">{@render projectForm()}</section>{/if}
+      {#each pSorted as p (p.id)}
+        {@const t = pTotals(p)}
+        {@const sh = pv.sheets[p.id]}
+        {@const waiting = pv.pending[p.id] ?? 0}
+        <section class="panel" class:archived={!p.active}>
+          {#if pEdit?.id === p.id}
+            {@render projectForm()}
+          {:else}
+            <div class="title">
+              <h2>// {p.name} {#if pComplete(p)}<span class="tag done">complete</span>{:else if !p.active}<span class="tag">archived</span>{/if}</h2>
+              <span><button class="link" onclick={() => openSheet(p.id)} aria-expanded={sheetFor === p.id}>[ sheet ]</button> <button class="link" onclick={() => editProject(p)}>[ edit ]</button></span>
+            </div>
+            <div class="meter" role="progressbar" aria-valuenow={Math.round(t.pct)} aria-label="{p.name}: {t.done} of {t.qty} parts"><span style="width: {t.pct}%"></span></div>
+            <p class="dim">{t.done} / {t.qty} parts{#if t.left} · {t.left} file{t.left === 1 ? '' : 's'} to go{/if}
+              {#if p.sheet} · {#if sh?.error}<span class="warn">sheet: {sh.error}{#if waiting} ({waiting} waiting, retrying each minute){/if}</span>{:else}sheet{sh?.name ? ` "${sh.name}"` : ''}{#if waiting} · sending {waiting}…{/if}{/if}{/if}</p>
+            {#if sheetFor === p.id}{@render sheetSetup(p)}{/if}
+            {#if p.parts.length}
+              <table>
+                <thead><tr><th>file</th><th>parts</th><th class="mini"></th><th>jobs left</th></tr></thead>
+                <tbody>
+                  {#each p.parts as x (x.file)}
+                    <tr class:finished={x.done >= x.qty}>
+                      <td class="file">{x.file}</td>
+                      <td>{x.done} / {x.qty}{#if x.per > 1}<span class="dim"> · {x.per} per job</span>{/if}</td>
+                      <td class="mini"><div class="meter"><span style="width: {Math.min(100, (x.done / x.qty) * 100)}%"></span></div></td>
+                      <td>{x.done >= x.qty ? '✓' : Math.ceil((x.qty - x.done) / x.per)}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            {:else}
+              <p class="dim">no files yet: [ edit ] and paste a list.</p>
+            {/if}
+          {/if}
+        </section>
+      {:else}
+        {#if !pEdit}
+          <section class="panel">
+            <p class="dim">no projects yet. A project is a list of files and how many of each you need. As jobs finish, MakerMon counts them toward the project that lists the file, so you can see what's left without ticking anything off. Each project can also log its jobs to a Google Sheet.</p>
+          </section>
+        {/if}
+      {/each}
+    </div>
   {:else if tab === 'history'}
     <div class="history" role="tabpanel">
       <div class="gridbar">
@@ -959,7 +1068,7 @@
                 <tr>
                   <td>{new Date(j.end * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
                   <td>{devices.find((d) => d.id === j.device)?.name ?? j.name}</td>
-                  <td class="file">{j.file || '---'}</td>
+                  <td class="file">{j.file || '---'}{#if projectName(j.project)}<span class="dim"> · {projectName(j.project)}</span>{/if}</td>
                   <td>{dur(j.run_s)}{#if j.partial}<span class="dim" title="MakerMon started mid-job, so only part of it was seen"> +</span>{/if}</td>
                   <td><span class="tag {j.result}" title={j.result === 'interrupted' ? 'MakerMon lost track of this job: the machine came back without it (power cut, reboot) or stayed offline for a day. Ends when it was last seen.' : undefined}>{RESULT[j.result] ?? j.result}</span></td>
                 </tr>
@@ -1176,6 +1285,50 @@
   {/if}
 </div>
 
+{#snippet projectForm()}
+  {#if pEdit}
+    <form class="plugform" onsubmit={(e) => { e.preventDefault(); saveProject(); }}>
+      <input bind:value={pEdit.name} required placeholder="project name, e.g. Order 1042" aria-label="Project name" />
+      <textarea bind:value={pEdit.list} rows={Math.min(16, Math.max(4, pEdit.list.split('\n').length + 1))} spellcheck="false" aria-label="Files" placeholder={'file, qty, parts per job, done\nbracket-v2, 12, 4\nlid, 3'}></textarea>
+      <p class="dim">one file per line: file, qty, then optionally parts per job (a full plate) and parts already done. Pasting the file and qty columns from a spreadsheet works. Names match whatever folder, extension or case the job has, and slicer suffixes like _PLA_1h20m are fine.</p>
+      {#if pEdit.id}<label><input type="checkbox" bind:checked={pEdit.active} /> taking jobs <span class="dim">(untick to archive: counts are kept)</span></label>{/if}
+      <div class="btns">
+        <button type="submit">[ save ]</button>
+        <button type="button" onclick={() => (pEdit = null)}>[ cancel ]</button>
+        {#if pEdit.id}
+          {@const id = pEdit.id}
+          <span class="spacer"></span>
+          <button type="button" class="danger" onblur={() => (confirming = null)} onclick={() => confirmThen('proj' + id, () => removeProject(id))}>{confirming === 'proj' + id ? '[ confirm rm ]' : '[ rm ]'}</button>
+        {/if}
+      </div>
+    </form>
+  {/if}
+{/snippet}
+
+{#snippet sheetSetup(p: Project)}
+  <div class="sheet">
+    {#if p.sheet}
+      <div class="row">
+        <span>linked{pv.sheets[p.id]?.name ? ` to "${pv.sheets[p.id].name}"` : ''}{#if pv.sheets[p.id]?.sent}<span class="dim"> · last sent {clock(pv.sheets[p.id].sent!)}</span>{/if}</span>
+        <button class="danger" onclick={() => linkSheet(p.id, null)}>[ unlink ]</button>
+      </div>
+      <p class="dim">each job of this project adds a row to the "MakerMon history" tab; "MakerMon progress" keeps the counts. Rows wait and retry if the sheet can't be reached.</p>
+    {:else}
+      <ol class="steps">
+        <li><button onclick={() => copyScript(p.id)}>[ copy setup script ]</button></li>
+        <li>in your Google Sheet: <b>Extensions → Apps Script</b>, paste it over everything, save</li>
+        <li><b>Deploy → New deployment → Web app</b>, Execute as: Me, Who has access: Anyone. Allow access <span class="dim">("Google hasn't verified this app" is expected for your own script: Advanced → Go to…)</span></li>
+        <li>paste the web app URL here:</li>
+      </ol>
+      {#if scriptText}<textarea class="script" readonly rows="6" value={scriptText} aria-label="Setup script" onfocus={(e) => e.currentTarget.select()}></textarea>{/if}
+      <form class="row" onsubmit={(e) => { e.preventDefault(); linkSheet(p.id, sheetUrl.trim()); }}>
+        <input bind:value={sheetUrl} placeholder="https://script.google.com/macros/s/…/exec" aria-label="Apps Script web app URL" autocomplete="off" />
+        <button type="submit" disabled={!sheetUrl.trim() || linking}>{linking ? '[ testing… ]' : '[ link ]'}</button>
+      </form>
+    {/if}
+  </div>
+{/snippet}
+
 <style>
   .rain { position: fixed; inset: 0; z-index: 0; opacity: .14; pointer-events: none; }
   .shell { position: relative; z-index: 1; padding: 0 1.25rem 2rem; }
@@ -1313,5 +1466,13 @@
   th { text-align: left; color: var(--dim); font-weight: normal; border-bottom: 1px solid var(--line); padding: .3rem .4rem; }
   td { border-bottom: 1px dashed var(--line); padding: .3rem .4rem; }
   td.file { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meter { height: 4px; background: var(--line); }
+  .meter span { display: block; height: 100%; background: var(--accent); transition: width .6s; }
+  th.mini, td.mini { width: 25%; }
+  tr.finished td { color: var(--dim); }
+  .archived { opacity: .6; }
+  .sheet { display: flex; flex-direction: column; gap: .5rem; border: 1px dashed var(--line); padding: .6rem; }
+  .steps { margin: 0; padding-left: 1.4rem; display: grid; gap: .3rem; }
+  .script { font: inherit; font-size: .75rem; background: inherit; color: inherit; border: 1px solid var(--line); padding: .3rem; }
   .tag.done { color: var(--ok); } .tag.failed, .tag.alarm { color: var(--err); } .tag.cancelled, .tag.idle, .tag.interrupted { color: var(--warn); }
 </style>

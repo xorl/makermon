@@ -147,6 +147,9 @@ pub struct Job {
     pub result: String,
     /// MakerMon started mid-job, so `start` and `run_s` only cover the part it saw.
     pub partial: bool,
+    /// Id of the project the job was counted for (matched by file name when it ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A job in progress, kept in jobs.json so a restart (power cut, crash, update) picks it back up.
@@ -200,7 +203,7 @@ pub fn track(open: &mut Option<Open>, prev: &Status, new: &Status, ran: f64, now
         }
         let gone = open.take().map(lost); // a different job is running now
         let saw_start = prev.online && !prev.state.is_empty() && !job(&prev.state);
-        let job = Job { device: new.id.clone(), name: new.name.clone(), file, start: now, end: 0, run_s: 0, result: String::new(), partial: !saw_start };
+        let job = Job { device: new.id.clone(), name: new.name.clone(), file, start: now, end: 0, run_s: 0, result: String::new(), partial: !saw_start, project: None };
         *open = Some(Open { job, run: 0.0, seen: now });
         return (gone, true);
     }
@@ -336,7 +339,7 @@ mod tests {
         assert_eq!(tick(&mut s, 0.2), ["lube"]);
         assert!(tick(&mut s, 1.0).is_empty()); // only once
 
-        let j = Job { device: "1".into(), name: "P1S".into(), file: "a, \"b\".gcode".into(), start: 1, end: 61, run_s: 60, result: "done".into(), partial: false };
+        let j = Job { device: "1".into(), name: "P1S".into(), file: "a, \"b\".gcode".into(), start: 1, end: 61, run_s: 60, result: "done".into(), partial: false, project: None };
         assert_eq!(csv(&[j]).lines().nth(1).unwrap(), "P1S,\"a, \"\"b\"\".gcode\",1,61,1.0,done,false");
     }
 

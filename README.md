@@ -131,6 +131,35 @@ The **HISTORY** tab lists every job as it ends, for every machine: when it ended
 
 Files are written to a temporary file and then renamed over the old one, so a power cut mid-save can't leave a half-written file. A job's hours count on the day it ended. Nothing from before this version is recorded.
 
+## Projects
+
+The **PROJECTS** tab tracks what's left to print. A project is a list of files and how many of each you need. Paste the file and qty columns straight from a spreadsheet, or type one per line: `file, qty, parts per job, done`. "Parts per job" is for plates that make several parts; "done" is for parts made before or without MakerMon.
+
+When a job finishes, MakerMon counts it toward the project that lists its file, with nothing to click:
+- names match without folders, extensions (`.gcode`, `.3mf`, `.gcode.3mf`, `.nc`, …) or case, and slicer suffixes such as `bracket_PLA_1h20m` count as `bracket`
+- if several projects list the file, the oldest one that still needs it gets the job; an extra beyond every project's qty goes to the oldest
+- failed, cancelled and interrupted jobs are tagged with the project (they show in HISTORY and on its sheet) but count nothing
+- untick **taking jobs** to archive a project: it keeps its counts and stops collecting jobs.
+
+A finished project sends one "Project … complete" notification (when notifications are on). Counts live in `projects.json`, so clearing the history doesn't reset them.
+
+### Google Sheets
+
+Each project can log its jobs to a Google Sheet of yours. MakerMon never signs in to Google: a small Apps Script that you deploy from your own sheet receives the rows.
+
+1. Under the project, click **[ sheet ] → copy setup script**.
+2. In the Google Sheet: **Extensions → Apps Script**, paste over everything, save.
+3. **Deploy → New deployment → Web app**, Execute as **Me**, Who has access **Anyone**, then Deploy and allow access. Google warns that it "hasn't verified this app": it's your own script, so choose Advanced → Go to….
+4. Paste the web app URL (`https://script.google.com/macros/s/…/exec`) into MakerMon and click **link**. The test fills in the progress tab.
+
+The script adds two tabs:
+- **MakerMon history**: a row per job of the project (ended, project, machine, file, match key, run minutes, result, job ID). A retried send never adds a duplicate.
+- **MakerMon progress**: the project's files with qty, done and remaining.
+
+To show progress in your own list, look the file up in the progress tab, e.g. `=IFERROR(INDEX('MakerMon progress'!E:E, MATCH(A2, 'MakerMon progress'!B:B, 0)), 0)`. The file is written as it appears in the project.
+
+The script rejects requests without the project's secret, which is stored in the system keychain. Rows that can't be sent (no internet, sheet unavailable) wait in `sheet_outbox.json` and are retried every minute; any error shows on the project. Some company Google Workspace accounts don't allow "Anyone" web apps; personal Google accounts do. Each project has its own secret, so link each project to its own sheet.
+
 ## Error messages
 
 - **Bambu:** `print_error` and HMS codes are translated using Bambu Lab's public code list (`e.bambulab.com/query.php`). It is fetched at launch and cached in the app cache folder, so it still works on a LAN-only network after one online run.
@@ -143,9 +172,9 @@ Pick one under Config → Appearance: Vesper (default; [raunofreiberg/vesper](ht
 
 ## Where things are stored
 
-- Job history: `history.jsonl`, jobs in progress: `jobs.json`, workshop extras: `shop.json` (same folder).
+- Job history: `history.jsonl`, jobs in progress: `jobs.json`, workshop extras: `shop.json`, projects: `projects.json`, rows waiting for Google Sheets: `sheet_outbox.json` (same folder).
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
-- Secrets (Bambu access codes, Moonraker API keys, extra-camera passwords, the Discord webhook URL) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
+- Secrets (Bambu access codes, Moonraker API keys, extra-camera passwords, the Discord webhook URL, Google Sheets script secrets) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
 
 ## Releases (GitHub Actions)
 

@@ -2,6 +2,7 @@ mod cams;
 mod codes;
 mod discover;
 mod printers;
+mod projects;
 mod shop;
 mod tray;
 
@@ -113,6 +114,11 @@ struct Mon {
     jobs: Mutex<HashMap<String, shop::Open>>,
     /// Last mid-job save of jobs.json + shop.json.
     checkpoint: Mutex<Option<std::time::Instant>>,
+    projects: Mutex<Vec<projects::Project>>,
+    /// Rows waiting to go to Google Sheets, mirrored to sheet_outbox.json so they survive a restart.
+    outbox: Mutex<Vec<projects::Outgoing>>,
+    outbox_wake: tokio::sync::Notify,
+    sheets: Mutex<HashMap<String, SheetState>>,
     http: reqwest::Client,
 }
 
@@ -322,6 +328,22 @@ fn write_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(path, serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
 }
+fn projects_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("projects.json"))
+}
+fn outbox_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("sheet_outbox.json"))
+}
+fn save_projects(app: &AppHandle) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&*app.state::<Mon>().projects.lock().unwrap()).unwrap();
+    write_atomic(&projects_path(app)?, json.as_bytes())
+}
+fn save_outbox(app: &AppHandle) {
+    let json = serde_json::to_string(&*app.state::<Mon>().outbox.lock().unwrap()).unwrap();
+    if let Err(e) = outbox_path(app).and_then(|p| write_atomic(&p, json.as_bytes())) {
+        eprintln!("sheet_outbox.json: {e}");
+    }
+}
 fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("history.jsonl"))
 }
@@ -458,12 +480,13 @@ fn record_job(app: &AppHandle, prev: &Status, new: &Status, ran: f64) {
         save_jobs(app);
     }
     if let Some(job) = done {
-        append_history(app, &job);
+        append_history(app, job);
     }
 }
 
-fn append_history(app: &AppHandle, job: &shop::Job) {
+fn append_history(app: &AppHandle, mut job: shop::Job) {
     use std::io::{Read, Seek, SeekFrom, Write};
+    count_job(app, &mut job);
     // ponytail: append-only file read whole by the History tab; fine for years of jobs, rotate if it ever gets slow.
     let res = history_path(app).and_then(|p| {
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -474,13 +497,163 @@ fn append_history(app: &AppHandle, job: &shop::Job) {
             f.seek(SeekFrom::End(-1)).and_then(|_| f.read_exact(&mut last)).map_err(|e| e.to_string())?;
         }
         let lead = if last[0] == b'\n' { "" } else { "\n" };
-        let line = format!("{lead}{}\n", serde_json::to_string(job).unwrap());
+        let line = format!("{lead}{}\n", serde_json::to_string(&job).unwrap());
         f.write_all(line.as_bytes()).and_then(|_| f.sync_data()).map_err(|e| e.to_string())
     });
     if let Err(e) = res {
         eprintln!("history.jsonl: {e}");
     }
-    let _ = app.emit("job", job);
+    let _ = app.emit("job", &job);
+}
+
+// ---------- projects + Google Sheets ----------
+
+/// The secret the project's Apps Script checks.
+fn sheet_key(id: &str) -> String {
+    format!("sheet:{id}")
+}
+
+/// How a project's sheet link is doing, shown on the project (never as a pop-up).
+#[derive(Serialize, Clone, Default)]
+struct SheetState {
+    /// Spreadsheet name, from the script's last reply.
+    name: Option<String>,
+    /// Last send failed with this; the rows wait and are retried every minute.
+    error: Option<String>,
+    /// Unix seconds of the last successful send.
+    sent: Option<u64>,
+}
+
+#[derive(Serialize, Clone)]
+struct ProjectsView {
+    projects: Vec<projects::Project>,
+    sheets: HashMap<String, SheetState>,
+    /// Rows still waiting per project.
+    pending: HashMap<String, usize>,
+}
+
+fn projects_view(app: &AppHandle) -> ProjectsView {
+    let mon = app.state::<Mon>();
+    let mut pending = HashMap::new();
+    for o in mon.outbox.lock().unwrap().iter().filter(|o| o.job.is_some()) {
+        *pending.entry(o.project.clone()).or_insert(0) += 1;
+    }
+    let projects = mon.projects.lock().unwrap().clone();
+    let sheets = mon.sheets.lock().unwrap().clone();
+    ProjectsView { projects, sheets, pending }
+}
+fn projects_changed(app: &AppHandle) {
+    let _ = app.emit("projects", projects_view(app));
+}
+
+/// `job: None` = only refresh the sheet's progress tab (one such request per project is enough).
+fn queue_sheet(app: &AppHandle, project: &str, job: Option<shop::Job>) {
+    let mon = app.state::<Mon>();
+    {
+        let mut out = mon.outbox.lock().unwrap();
+        if job.is_some() || !out.iter().any(|o| o.project == project && o.job.is_none()) {
+            out.push(projects::Outgoing { project: project.to_string(), job });
+        }
+    }
+    save_outbox(app);
+    mon.outbox_wake.notify_one();
+}
+
+/// Counts a finished job for the project its file is listed in (if any), before it goes to history.
+fn count_job(app: &AppHandle, job: &mut shop::Job) {
+    let mon = app.state::<Mon>();
+    let hit = {
+        let mut ps = mon.projects.lock().unwrap();
+        projects::record(&mut ps, job).map(|(i, complete)| (ps[i].id.clone(), ps[i].name.clone(), ps[i].sheet.is_some(), complete, ps[i].parts.len()))
+    };
+    let Some((id, name, sheet, complete, files)) = hit else { return };
+    if let Err(e) = save_projects(app) {
+        eprintln!("projects.json: {e}");
+    }
+    if sheet {
+        queue_sheet(app, &id, Some(job.clone()));
+    }
+    if complete && mon.settings.lock().unwrap().notify {
+        notify(app, Ev::Finished, format!("Project {name} complete"), format!("all {files} file{} printed", if files == 1 { "" } else { "s" }));
+    }
+    projects_changed(app);
+}
+
+/// Posts to the project's Apps Script; returns the spreadsheet's name.
+async fn post_sheet(http: &reqwest::Client, p: &projects::Project, job: Option<&shop::Job>) -> Result<String, String> {
+    let url = p.sheet.as_deref().ok_or("no sheet linked")?;
+    let secret = get_secret(&sheet_key(&p.id)).ok_or("the sheet's secret is missing: copy the setup script again and redeploy it")?;
+    let body = projects::payload(&secret, Some(p), job).to_string();
+    // Google answers with a redirect to the script's output; reqwest follows it as a GET, which is what it expects.
+    let r = http.post(url).header("content-type", "text/plain;charset=utf-8").body(body).timeout(std::time::Duration::from_secs(45)).send().await
+        .map_err(|e| format!("couldn't reach Google: {e}"))?;
+    let status = r.status();
+    let text = r.text().await.map_err(|e| format!("couldn't reach Google: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| match status.as_u16() {
+        404 => "Google doesn't know this web app URL: copy it again from Deploy → Manage deployments".to_string(),
+        _ => "Google didn't run the script: in Deploy → Manage deployments, set Who has access to Anyone (Execute as: Me)".to_string(),
+    })?;
+    if v["ok"] == true {
+        Ok(v["sheet"].as_str().unwrap_or("your sheet").to_string())
+    } else {
+        Err(v["error"].as_str().unwrap_or("the script refused the request").to_string())
+    }
+}
+
+/// Sends waiting rows in order. A project whose sheet fails keeps its rows (in order) for the next round.
+async fn send_outbox(app: &AppHandle) {
+    let mon = app.state::<Mon>().inner();
+    let queue = mon.outbox.lock().unwrap().clone();
+    if queue.is_empty() {
+        return;
+    }
+    let mut failed = std::collections::HashSet::new();
+    for o in queue {
+        if failed.contains(&o.project) {
+            continue;
+        }
+        let p = mon.projects.lock().unwrap().iter().find(|p| p.id == o.project).cloned();
+        let res = match &p {
+            Some(p) if p.sheet.is_some() => post_sheet(&mon.http, p, o.job.as_ref()).await.map(Some),
+            _ => Ok(None), // project removed or unlinked since: drop the row
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        {
+            let mut sheets = mon.sheets.lock().unwrap();
+            let st = sheets.entry(o.project.clone()).or_default();
+            match res {
+                Ok(name) => {
+                    if name.is_some() {
+                        (st.name, st.error, st.sent) = (name, None, Some(now));
+                    }
+                    let same = |x: &projects::Outgoing| x.project == o.project && x.job.as_ref().map(|j| (&j.device, j.start)) == o.job.as_ref().map(|j| (&j.device, j.start));
+                    let mut out = mon.outbox.lock().unwrap();
+                    if let Some(i) = out.iter().position(same) {
+                        out.remove(i);
+                    }
+                }
+                Err(e) => {
+                    st.error = Some(e);
+                    failed.insert(o.project.clone());
+                }
+            }
+        }
+        save_outbox(app);
+    }
+    projects_changed(app);
+}
+
+async fn sheet_loop(app: AppHandle) {
+    let mon = app.state::<Mon>().inner();
+    loop {
+        send_outbox(&app).await;
+        let waiting = !mon.outbox.lock().unwrap().is_empty();
+        let wait = std::time::Duration::from_secs(if waiting { 60 } else { 3600 });
+        tokio::select! {
+            _ = mon.outbox_wake.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
 }
 
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
@@ -702,7 +875,7 @@ fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
         let mut job = o.job;
         (job.end, job.run_s, job.result) = (o.seen.max(job.start), o.run as u64, "interrupted".into());
         save_jobs(&app);
-        append_history(&app, &job);
+        append_history(&app, job);
     }
     mon.devices.lock().unwrap().retain(|d| d.id() != id);
     save(&app)?;
@@ -989,6 +1162,99 @@ fn export_history(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn projects(app: AppHandle) -> ProjectsView {
+    projects_view(&app)
+}
+
+/// Creates (no id) or updates a project. `list`: one file per line, optionally with qty, parts per job and
+/// done, separated by tabs or commas (a paste from a spreadsheet works).
+#[tauri::command]
+fn save_project(app: AppHandle, id: Option<String>, name: String, list: String, active: bool) -> Result<ProjectsView, String> {
+    let parts = projects::parse(&list)?;
+    let mon = app.state::<Mon>();
+    let (pid, linked) = {
+        let mut ps = mon.projects.lock().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut next = match &id {
+            Some(id) => ps.iter().find(|p| &p.id == id).cloned().ok_or("that project no longer exists")?,
+            None => projects::Project { id: format!("{:x}", now.as_nanos()), name: String::new(), created: now.as_secs(), active: true, parts: vec![], sheet: None },
+        };
+        // ponytail: a job finishing while the list is open for editing has its count overwritten by the form's.
+        (next.name, next.parts, next.active) = (name.trim().to_string(), parts, active);
+        projects::validate(&next)?;
+        let r = (next.id.clone(), next.sheet.is_some());
+        match ps.iter_mut().find(|p| p.id == next.id) {
+            Some(p) => *p = next,
+            None => ps.push(next),
+        }
+        r
+    };
+    save_projects(&app)?;
+    if linked {
+        queue_sheet(&app, &pid, None);
+    }
+    projects_changed(&app);
+    Ok(projects_view(&app))
+}
+
+#[tauri::command]
+fn remove_project(app: AppHandle, id: String) -> Result<ProjectsView, String> {
+    let mon = app.state::<Mon>();
+    mon.projects.lock().unwrap().retain(|p| p.id != id);
+    save_projects(&app)?;
+    mon.outbox.lock().unwrap().retain(|o| o.project != id);
+    save_outbox(&app);
+    mon.sheets.lock().unwrap().remove(&id);
+    set_secret(&sheet_key(&id), None)?;
+    projects_changed(&app);
+    Ok(projects_view(&app))
+}
+
+/// The Apps Script for the project's sheet, with its secret (made on first use, kept until the project is removed).
+#[tauri::command]
+fn sheet_script(id: String) -> Result<String, String> {
+    let key = sheet_key(&id);
+    let secret = match get_secret(&key) {
+        Some(s) => s,
+        None => {
+            let s = cams::hex(&cams::random::<16>());
+            set_secret(&key, Some(&s))?;
+            s
+        }
+    };
+    Ok(projects::script(&secret))
+}
+
+/// Links (after a test post that also fills the progress tab) or, with no URL, unlinks the project's sheet.
+#[tauri::command]
+async fn link_sheet(app: AppHandle, id: String, url: Option<String>) -> Result<ProjectsView, String> {
+    let mon = app.state::<Mon>().inner();
+    let mut p = mon.projects.lock().unwrap().iter().find(|p| p.id == id).cloned().ok_or("that project no longer exists")?;
+    let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    let mut state = SheetState::default();
+    if let Some(u) = &url {
+        projects::check_url(u)?;
+        p.sheet = Some(u.clone());
+        let name = post_sheet(&mon.http, &p, None).await?;
+        state = SheetState { name: Some(name), error: None, sent: Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()) };
+    }
+    if let Some(x) = mon.projects.lock().unwrap().iter_mut().find(|x| x.id == id) {
+        x.sheet = url.clone();
+    }
+    save_projects(&app)?;
+    if url.is_some() {
+        mon.sheets.lock().unwrap().insert(id.clone(), state);
+        mon.outbox_wake.notify_one(); // rows that waited for a fixed link
+    } else {
+        mon.sheets.lock().unwrap().remove(&id);
+        mon.outbox.lock().unwrap().retain(|o| o.project != id);
+        save_outbox(&app);
+    }
+    projects_changed(&app);
+    Ok(projects_view(&app))
+}
+
+#[tauri::command]
 async fn test_plug(app: AppHandle, plug: shop::Plug) -> Result<(), String> {
     fire(&app.state::<Mon>().http, &plug).await
 }
@@ -1049,6 +1315,19 @@ pub fn run() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => eprintln!("jobs.json: {e}"),
             }
+            match std::fs::read_to_string(projects_path(&h)?) {
+                Ok(s) => *h.state::<Mon>().projects.lock().unwrap() = serde_json::from_str(&s)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            match std::fs::read_to_string(outbox_path(&h)?) {
+                Ok(s) => match serde_json::from_str(&s) {
+                    Ok(o) => *h.state::<Mon>().outbox.lock().unwrap() = o,
+                    Err(e) => eprintln!("sheet_outbox.json ignored: {e}"),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("sheet_outbox.json: {e}"),
+            }
             let cache = h.path().app_cache_dir()?.join("bambu_codes.json");
             spawn(codes::load_bambu(h.state::<Mon>().http.clone(), cache));
             let legacy: Vec<String> = std::iter::once(DISCORD.to_string()).chain(devices.iter().map(|d| device_key(d.id()))).collect();
@@ -1059,6 +1338,7 @@ pub fn run() {
             *h.state::<Mon>().devices.lock().unwrap() = devices;
             tray::create(&h)?;
             spawn(update_loop(h.clone()));
+            spawn(sheet_loop(h.clone())); // after load_secrets: it needs the sheet secrets
             // The window starts invisible (tauri.conf.json), so "start minimized" never flashes it on screen.
             let s = h.state::<Mon>().settings.lock().unwrap().clone();
             match (s.start_minimized, s.tray) {
@@ -1092,7 +1372,7 @@ pub fn run() {
             list_devices, statuses, add_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
             get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history,
-            set_camera, find_cameras, ffmpeg_available
+            set_camera, find_cameras, ffmpeg_available, projects, save_project, remove_project, sheet_script, link_sheet
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

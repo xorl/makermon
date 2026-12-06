@@ -1,0 +1,8 @@
+# Every text file is LF in the repo and in every checkout, whatever core.autocrlf says.
+* text=auto eol=lf
+
+# Binary: never touch.
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary

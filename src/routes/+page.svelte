@@ -5,17 +5,19 @@
   import { onMount } from 'svelte';
 
   type Kind = 'bambu' | 'moonraker' | 'grbl';
+  /** The extra camera every machine can have. */
+  type Cam = { kind: 'onvif' | 'rtsp' | 'http'; url: string; user: string; photos: boolean };
   type Device = {
     kind: Kind; id: string; name: string; host?: string; serial?: string; url?: string;
-    port?: number; udp?: boolean; camera_url?: string | null;
+    port?: number; udp?: boolean; camera_url?: string | null; fluidnc?: boolean; cam?: Cam | null;
   };
   type Status = {
     id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
     remaining_min?: number; layer?: string; nozzle?: number; bed?: number; error?: string;
     pos?: string; feed?: number; spindle?: number;
   };
-  type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
-  type Form = { kind: Kind; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
+  type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string; port?: number };
+  type Form = { kind: Kind | 'fluidnc'; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
     ['vesper', 'Vesper'], ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
@@ -39,6 +41,12 @@
   let form = $state<Form>(blankForm());
   let found = $state<Found[] | null>(null);
   let scanning = $state(false);
+  // Extra camera editor on the device page.
+  let camEdit = $state<string | null>(null); // device id being edited
+  let camForm = $state<Cam & { password: string }>({ kind: 'onvif', url: '', user: '', photos: false, password: '' });
+  let foundCams = $state<{ name: string; url: string }[] | null>(null);
+  let findingCams = $state(false);
+  let ffmpegOk = $state(true);
   let confirming = $state<string | null>(null);
   let discordSet = $state(false);
   let discordUrl = $state('');
@@ -99,6 +107,7 @@
     loadShops();
     invoke<typeof update>('update_info').then((u) => (update = u));
     invoke<boolean>('discord_configured').then((v) => (discordSet = v));
+    invoke<boolean>('ffmpeg_available').then((v) => (ffmpegOk = v));
     invoke<Settings>('get_settings').then((s) => {
       cfg = s;
       alertMode = !s.notify ? 'off' : s.milestones.join() === '100' ? 'finish' : 'custom';
@@ -134,7 +143,11 @@
 
   // ---------- cameras ----------
 
-  const hasCamera = (d: Device) => d.kind !== 'grbl' || !!d.camera_url;
+  /** The machine's own camera (printers; a CNC only with a camera URL). */
+  const builtin = (d: Device) => d.kind !== 'grbl' || !!d.camera_url;
+  const hasCamera = (d: Device) => builtin(d) || !!d.cam;
+  /** Stream id of the extra camera when it's shown beside the machine's own. */
+  const extraId = (d: Device) => `${d.id}#2`;
   const blobUrl = (buf: ArrayBuffer) => URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
   function swap(map: Record<string, string>, id: string, url: string) {
     if (map[id]) URL.revokeObjectURL(map[id]);
@@ -199,7 +212,7 @@
     gridLive = !gridLive;
     for (const d of devices) {
       if (!gridLive) stopCam(d.id);
-      else if (hasCamera(d) && status[d.id]?.online && !(d.id in cams)) (d.kind === 'moonraker' ? startRtc : startCam)(d.id);
+      else if (hasCamera(d) && status[d.id]?.online && !(d.id in cams)) (d.kind === 'moonraker' && builtin(d) ? startRtc : startCam)(d.id);
     }
   }
 
@@ -231,11 +244,42 @@
     selected = d.id; log = []; confirming = null;
     feed = d.kind === 'grbl' ? 1000 : 3000;
     loadShops();
-    if (hasCamera(d) && !(d.id in cams)) (d.kind === 'moonraker' ? startRtc : startCam)(d.id);
+    if (hasCamera(d) && !(d.id in cams)) (d.kind === 'moonraker' && builtin(d) ? startRtc : startCam)(d.id);
+    if (builtin(d) && d.cam && !(extraId(d) in cams)) startCam(extraId(d));
+    camEdit = null;
   }
   function close() {
     if (selected && !gridLive) stopCam(selected);
+    if (selected) stopCam(`${selected}#2`);
     selected = null;
+  }
+
+  // ---------- extra camera ----------
+
+  function editCam(d: Device) {
+    camEdit = d.id;
+    camForm = d.cam ? { ...d.cam, password: '' } : { kind: 'onvif', url: '', user: '', photos: false, password: '' };
+    foundCams = null;
+  }
+  async function saveCam(d: Device, cam: Cam | null, password: string | null = null) {
+    try {
+      const next = await invoke<Device>('set_camera', { id: d.id, cam, password });
+      devices = devices.map((x) => (x.id === d.id ? next : x));
+      for (const id of [extraId(d), ...(builtin(d) ? [] : [d.id])]) {
+        stopCam(id);
+        delete camFail[id];
+        if (thumbs[id]) URL.revokeObjectURL(thumbs[id]);
+        delete thumbs[id];
+      }
+      camEdit = null;
+      msg = cam ? 'camera saved' : 'camera removed';
+      if (selected === d.id && next.cam) startCam(builtin(next) ? extraId(next) : next.id);
+    } catch (e) { fail(e); }
+  }
+  async function findCams() {
+    findingCams = true; foundCams = null;
+    try { foundCams = await invoke('find_cameras'); } catch (e) { fail(e); }
+    findingCams = false;
   }
   // Any tab leaves the device page like [ < back ] does (and stops its camera), including DASHBOARD itself.
   function goTab(t: typeof tab) {
@@ -351,12 +395,14 @@
   // ---------- devices ----------
 
   function blankForm(f?: Found): Form {
-    return { kind: f?.kind ?? 'bambu', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
+    const kind = f?.kind === 'grbl' && f.model === 'FluidNC' ? 'fluidnc' : (f?.kind ?? 'bambu');
+    return { kind, name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: f?.port ?? 23, udp: false, camera_url: '' };
   }
 
   // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
   let adding = $state<'new' | 'known' | null>(null);
-  const keyOf = (x: { serial?: string | null; url?: string | null }) => x.serial ?? x.url;
+  const keyOf = (x: { serial?: string | null; url?: string | null; host?: string; port?: number }) =>
+    x.serial ?? x.url ?? (x.port ? `${x.host}:${x.port}` : undefined);
   const isKnown = (f: Found) => devices.some((d) => keyOf(d) === keyOf(f));
   function openAdd(f?: Found) { form = blankForm(f); adding = f && isKnown(f) ? 'known' : 'new'; }
   function modal(d: HTMLDialogElement) { d.showModal(); } // native modal: Esc closes, focus is trapped
@@ -365,7 +411,9 @@
     const f = form;
     const device =
       f.kind === 'bambu' ? { kind: 'bambu', id: '', name: f.name || 'P1S', host: f.host.trim(), serial: f.serial.trim() }
-      : f.kind === 'grbl' ? { kind: 'grbl', id: '', name: f.name || 'CNC', host: f.host.trim(), port: Number(f.port), udp: f.udp, camera_url: f.camera_url.trim() || null }
+      : f.kind === 'grbl' || f.kind === 'fluidnc'
+        ? { kind: 'grbl', id: '', name: f.name || (f.kind === 'fluidnc' ? 'FluidNC' : 'CNC'), host: f.host.trim(), port: Number(f.port),
+            udp: f.kind === 'grbl' && f.udp, camera_url: f.camera_url.trim() || null, fluidnc: f.kind === 'fluidnc' }
       : { kind: 'moonraker', id: '', name: f.name || 'Klipper', url: f.url.trim() };
     try {
       devices.push(await invoke<Device>('add_device', { device, secret: f.secret || null }));
@@ -380,6 +428,7 @@
     confirming = null;
     if (selected === d.id) close();
     stopCam(d.id);
+    stopCam(extraId(d));
     try {
       await invoke('remove_device', { id: d.id });
       devices = devices.filter((x) => x.id !== d.id);
@@ -441,6 +490,7 @@
   const eta = (m: number) => `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`;
   const where = (d: Device) => (d.kind === 'moonraker' ? d.url : d.kind === 'grbl' ? `${d.host}:${d.port}${d.udp ? '/udp' : ''}` : d.host);
   const kindLabel = { bambu: 'BAMBU', moonraker: 'KLIPPER', grbl: 'GRBL' } as const;
+  const kindOf = (d: { kind: Kind; fluidnc?: boolean; model?: string }) => (d.kind === 'grbl' && (d.fluidnc || d.model === 'FluidNC') ? 'FLUIDNC' : kindLabel[d.kind]);
   const stateOf = (s?: Status) => (!s ? 'connecting' : !s.online ? (s.state ? 'offline' : 'connecting') : s.state || 'connecting');
   // A CNC job reuses the printer states; just say "running" instead of "printing".
   const label = (d: Device, st: string) => (d.kind === 'grbl' && st === 'printing' ? 'running' : st);
@@ -543,7 +593,7 @@
       <div class="drill-head">
         <button onclick={close}>[ &lt; back ]</button>
         <h2>{d.name}</h2>
-        <span class="dim">{kindLabel[d.kind]} · {where(d)}</span>
+        <span class="dim">{kindOf(d)} · {where(d)}</span>
       </div>
 
       <div class="drill-grid">
@@ -558,11 +608,74 @@
               <p class="err">camera gave up: {failed.error}</p>
               <div><button disabled={wait > 0} onclick={() => startCam(d.id)}>{wait > 0 ? `[ retry in ${wait}s ]` : '[ retry camera ]'}</button></div>
             {:else}
-              <div><button onclick={() => (d.id in cams ? stopCam(d.id) : (d.kind === 'moonraker' ? startRtc : startCam)(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
+              <div><button onclick={() => (d.id in cams ? stopCam(d.id) : (d.kind === 'moonraker' && builtin(d) ? startRtc : startCam)(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
             {/if}
           {/if}
           {@render stats(d, s, st)}
         </div>
+
+        <section class="panel">
+          <h2>// extra camera</h2>
+          {#if d.cam && builtin(d)}
+            {@const x = extraId(d)}
+            {@const ximg = cams[x] || thumbs[x]}
+            {@const xfail = camFail[x]}
+            {@const xwait = xfail ? Math.ceil((xfail.until - now) / 1000) : 0}
+            <div class="thumb">
+              {#if ximg}<img src={ximg} alt="{d.name} extra camera" />{:else}<div class="placeholder" style="--icon: url(/printer.svg)"></div>{/if}
+              {#if x in cams}<span class="badge live">● LIVE</span>{/if}
+            </div>
+            {#if camNote[x]}<p class="warn">camera: {camNote[x]}</p>{/if}
+            {#if xfail}
+              <p class="err">camera gave up: {xfail.error}</p>
+              <div><button disabled={xwait > 0} onclick={() => startCam(x)}>{xwait > 0 ? `[ retry in ${xwait}s ]` : '[ retry camera ]'}</button></div>
+            {:else}
+              <div><button onclick={() => (x in cams ? stopCam(x) : startCam(x))}>{x in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
+            {/if}
+          {/if}
+          {#if camEdit === d.id}
+            <form class="checks" onsubmit={(e) => { e.preventDefault(); const { password, ...cam } = camForm; saveCam(d, { ...cam, photos: builtin(d) && cam.photos }, password || null); }}>
+              <label>type
+                <select bind:value={camForm.kind}>
+                  <option value="onvif">ONVIF camera</option>
+                  <option value="rtsp">RTSP stream</option>
+                  <option value="http">HTTP snapshot / MJPEG</option>
+                </select>
+              </label>
+              <label>{camForm.kind === 'onvif' ? 'address' : 'url'}
+                <input bind:value={camForm.url} required placeholder={camForm.kind === 'onvif' ? '192.168.1.80 (or http://192.168.1.80:2020)' : camForm.kind === 'rtsp' ? 'rtsp://192.168.1.80:554/stream2 (password below)' : 'http://192.168.1.80/snapshot.jpg'} />
+              </label>
+              {#if camForm.kind === 'onvif'}
+                <div class="btns">
+                  <button type="button" onclick={findCams} disabled={findingCams}>{findingCams ? '[ looking… ]' : '[ find onvif cameras ]'}</button>
+                  {#if foundCams && !foundCams.length}<span class="dim">none answered (ONVIF may be off in the camera's settings)</span>{/if}
+                </div>
+                {#each foundCams ?? [] as c (c.url)}
+                  <button type="button" class="row" onclick={() => (camForm.url = c.url)}>{c.name} <span class="dim">{c.url}</span></button>
+                {/each}
+              {/if}
+              <label>username <input bind:value={camForm.user} autocomplete="off" placeholder="admin" /></label>
+              <label>password <input type="password" bind:value={camForm.password} autocomplete="off" placeholder={d.cam ? '(unchanged)' : ''} /></label>
+              {#if builtin(d)}<label><input type="checkbox" bind:checked={camForm.photos} /> use for thumbnails and Discord photos</label>{/if}
+              <p class="dim">
+                {camForm.kind === 'rtsp' ? 'tip: use the camera\'s substream (lower resolution) for a lighter live view.' : camForm.kind === 'onvif' ? 'MakerMon asks the camera for its stream and snapshot addresses. The password is kept in the system keychain.' : 'any URL that returns a JPEG, or an MJPEG stream.'}
+              </p>
+              <div class="row"><button type="button" onclick={() => (camEdit = null)}>[ cancel ]</button><button type="submit">[ save ]</button></div>
+            </form>
+          {:else if d.cam}
+            <p><span class="tag">{d.cam.kind.toUpperCase()}</span> {d.cam.url}{#if d.cam.user} <span class="dim">as {d.cam.user}</span>{/if}</p>
+            {#if !builtin(d)}<p class="dim">shown above as this machine's camera, and used for thumbnails and Discord photos.</p>
+            {:else}<label><input type="checkbox" checked={d.cam.photos} onchange={() => saveCam(d, { ...d.cam!, photos: !d.cam!.photos })} /> use for thumbnails and Discord photos</label>{/if}
+            {#if d.cam.kind !== 'http' && !ffmpegOk}<p class="warn">this build has no ffmpeg, so RTSP video won't play{d.cam.kind === 'onvif' ? ' (ONVIF snapshots still work)' : ''}.</p>{/if}
+            <div class="row">
+              <button onclick={() => editCam(d)}>[ edit ]</button>
+              <button class="danger" onblur={() => (confirming = null)} onclick={() => confirmThen('rmcam', () => saveCam(d, null))}>{confirming === 'rmcam' ? '[ confirm remove ]' : '[ remove ]'}</button>
+            </div>
+          {:else}
+            <p class="dim">add an RTSP, ONVIF or HTTP camera, e.g. one on the bed or the bit.</p>
+            <div><button onclick={() => editCam(d)}>[ + add camera ]</button></div>
+          {/if}
+        </section>
 
         <section class="panel">
           <h2>// upkeep</h2>
@@ -765,7 +878,7 @@
           <div class="body">
             <div class="title">
               <h2><button class="open" onclick={() => open(d)} aria-label="Open {d.name} controls">{d.name}</button></h2>
-              <span class="dim">{kindLabel[d.kind]}</span>
+              <span class="dim">{kindOf(d)}</span>
             </div>
             {@render stats(d, s, st)}
           </div>
@@ -866,7 +979,7 @@
         <h2>// devices</h2>
         {#each devices as d (d.id)}
           <div class="row">
-            <span><span class="tag">{kindLabel[d.kind]}</span> {d.name} <span class="dim">{where(d)}</span></span>
+            <span><span class="tag">{kindOf(d)}</span> {d.name} <span class="dim">{where(d)}</span></span>
             <button class="danger" onclick={() => remove(d)} onblur={() => (confirming = null)}>
               {confirming === d.id ? '[ confirm rm ]' : '[ rm ]'}
             </button>
@@ -885,14 +998,14 @@
         {#if found}
           {#each found as f}
             <div class="row">
-              <span><span class="tag">{kindLabel[f.kind]}</span> {f.name} <span class="dim">{f.kind === 'bambu' ? `${f.model ?? ''} ${f.host}` : f.url}</span></span>
+              <span><span class="tag">{kindOf(f)}</span> {f.name} <span class="dim">{f.kind === 'bambu' ? `${f.model ?? ''} ${f.host}` : f.kind === 'grbl' ? `${f.host}:${f.port}` : f.url}</span></span>
               {#if isKnown(f)}<span class="dim">added ✓</span>{:else}<button onclick={() => openAdd(f)}>[ + add ]</button>{/if}
             </div>
           {:else}
-            <p class="dim">nothing found. Bambu printers need LAN mode on; GRBL machines must be added by hand.</p>
+            <p class="dim">nothing found. Bambu printers need LAN mode on; CNC controllers are found by their telnet port (23), others must be added by hand.</p>
           {/each}
         {:else}
-          <p class="dim">Bambu over SSDP (~8 s) + Klipper on the local /24.</p>
+          <p class="dim">Bambu over SSDP (~8 s) + Klipper and GRBL / FluidNC on the local /24.</p>
         {/if}
       </section>
 
@@ -911,7 +1024,8 @@
           <select bind:value={form.kind}>
             <option value="bambu">Bambu Lab (LAN mode)</option>
             <option value="moonraker">Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
-            <option value="grbl">GRBL 1.1 CNC (network)</option>
+            <option value="fluidnc">FluidNC CNC (WiFi / Ethernet)</option>
+            <option value="grbl">GRBL 1.1 CNC (grblHAL, ESP3D, other network bridges)</option>
           </select>
         </label>
         <label>name <input bind:value={form.name} placeholder="workshop-p1s" /></label>
@@ -920,16 +1034,20 @@
           <label>serial <input bind:value={form.serial} required /></label>
           <label>lan access code <input type="password" bind:value={form.secret} required autocomplete="off" /></label>
           <p class="dim">printer: Settings → Network → LAN Only / access code</p>
-        {:else if form.kind === 'grbl'}
-          <label>host <input bind:value={form.host} placeholder="192.168.1.70" required /></label>
+        {:else if form.kind === 'grbl' || form.kind === 'fluidnc'}
+          <label>host <input bind:value={form.host} placeholder={form.kind === 'fluidnc' ? 'fluidnc.local or 192.168.1.70' : '192.168.1.70'} required /></label>
           <label>port <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
+          {#if form.kind === 'fluidnc'}
+            <p class="dim">FluidNC's telnet port (23). Jobs run from its SD card or flash show the file, progress and time left; jobs streamed from gSender are watched too.</p>
+          {:else}
           <label>transport
             <select bind:value={form.udp}>
               <option value={false}>TCP (telnet bridge: FluidNC, grblHAL, ESP3D)</option>
               <option value={true}>UDP</option>
             </select>
           </label>
-          <label>camera snapshot url <span class="dim">(optional, any IP cam JPEG endpoint)</span>
+          {/if}
+          <label>camera snapshot url <span class="dim">(optional, any IP cam JPEG endpoint; RTSP / ONVIF cameras: add them on the machine's page)</span>
             <input bind:value={form.camera_url} placeholder="http://192.168.1.80/snapshot.jpg" />
           </label>
           <p class="dim">status queries only, so it can watch a job gSender is running if the bridge allows a 2nd client.</p>
@@ -954,7 +1072,7 @@
         </div>
         {#if alertMode === 'custom'}
           <h3>progress alerts</h3>
-          <p class="dim">notify when a print crosses these marks. 100% = the "finished" alert. Printers only: GRBL streams report no progress.</p>
+          <p class="dim">notify when a print crosses these marks. 100% = the "finished" alert. CNC: only FluidNC jobs run from its SD card report progress.</p>
           <div class="row marks">
             {#each marks as m (m)}
               <label><input type="checkbox" checked={cfg.milestones.includes(m)} onchange={() => toggleMark(m)} /> {m}%</label>

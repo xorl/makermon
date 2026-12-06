@@ -1,5 +1,6 @@
 //! LAN discovery: Bambu printers announce themselves over SSDP on UDP 2021;
 //! Klipper/Moonraker doesn't announce by default, so probe the local /24.
+//! GRBL/FluidNC: probe telnet (23) on the /24 with the realtime `?` status query, which is safe even mid-job.
 
 use std::{
     io,
@@ -20,12 +21,15 @@ pub struct Found {
     serial: Option<String>,
     url: Option<String>,
     model: Option<String>,
+    /// GRBL/FluidNC telnet port.
+    port: Option<u16>,
 }
 
 pub async fn discover(http: &reqwest::Client) -> Result<Vec<Found>, String> {
-    let (bambu, klipper) = tokio::join!(bambu_ssdp(Duration::from_secs(8)), moonraker_scan(http));
+    let (bambu, klipper, cnc) = tokio::join!(bambu_ssdp(Duration::from_secs(8)), moonraker_scan(http), grbl_scan());
     let mut out = bambu.map_err(|e| format!("Bambu discovery (UDP 2021, is Bambu Studio holding it?): {e}"))?;
     out.extend(klipper);
+    out.extend(cnc);
     Ok(out)
 }
 
@@ -73,6 +77,7 @@ fn parse_ssdp(msg: &str, src: IpAddr) -> Option<Found> {
         serial: h("USN"),
         url: None,
         model: h("DevModel.bambu.com"),
+        port: None,
     })
 }
 
@@ -88,7 +93,7 @@ async fn moonraker_scan(http: &reqwest::Client) -> Vec<Found> {
             let r = http.get(format!("{url}/printer/info")).timeout(Duration::from_millis(1500)).send().await.ok()?;
             let v: Value = r.json().await.ok()?;
             let name = v["result"]["hostname"].as_str()?.to_string();
-            Some(Found { kind: "moonraker", name, host: ip.to_string(), url: Some(url), serial: None, model: None })
+            Some(Found { kind: "moonraker", name, host: ip.to_string(), url: Some(url), serial: None, model: None, port: None })
         });
     let mut out: Vec<Found> = vec![];
     for f in join_all(probes).await.into_iter().flatten() {
@@ -99,11 +104,53 @@ async fn moonraker_scan(http: &reqwest::Client) -> Vec<Found> {
     out
 }
 
+/// GRBL-family controllers with a telnet bridge on port 23 (FluidNC, grblHAL, ESP3D).
+async fn grbl_scan() -> Vec<Found> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(IpAddr::V4(me)) = local_ip() else { return vec![] };
+    let [a, b, c, _] = me.octets();
+    let probes = (1..=254u8).map(|d| async move {
+        let ip = Ipv4Addr::new(a, b, c, d);
+        let mut s = tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((ip, 23))).await.ok()?.ok()?;
+        s.write_all(b"?").await.ok()?;
+        let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
+            got.extend_from_slice(&buf[..n]);
+            if n == 0 || grbl_reply(&String::from_utf8_lossy(&got)) {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&got);
+        if !grbl_reply(&text) {
+            return None;
+        }
+        let fluid = text.contains("FluidNC");
+        let name = format!("{} {ip}", if fluid { "FluidNC" } else { "GRBL" });
+        Some(Found { kind: "grbl", name, host: ip.to_string(), serial: None, url: None, model: fluid.then(|| "FluidNC".into()), port: Some(23) })
+    });
+    join_all(probes).await.into_iter().flatten().collect()
+}
+
+/// Does this look like a GRBL status report, e.g. `<Idle|MPos:0.000,0.000,0.000|FS:0,0>`?
+fn grbl_reply(text: &str) -> bool {
+    const STATES: [&str; 9] = ["Idle", "Run", "Hold", "Jog", "Alarm", "Door", "Check", "Home", "Sleep"];
+    text.split('<').skip(1).any(|r| STATES.iter().any(|st| r.starts_with(st)) && r.contains('|') && r.contains('>'))
+}
+
 /// The LAN address the OS would route through. No packet is sent.
 fn local_ip() -> Option<IpAddr> {
     let s = StdUdp::bind("0.0.0.0:0").ok()?;
     s.connect("8.8.8.8:80").ok()?;
     Some(s.local_addr().ok()?.ip())
+}
+
+#[test]
+fn recognises_grbl_replies() {
+    assert!(grbl_reply("\u{fffd}\u{fffd}<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n"));
+    assert!(grbl_reply("Grbl 3.7 [FluidNC v3.7.8 '$' for help]\r\n<Run|WPos:1,2,3|FS:500,0>"));
+    assert!(!grbl_reply("login: "));
+    assert!(!grbl_reply("<html><body>Idle</body></html>"));
 }
 
 #[test]

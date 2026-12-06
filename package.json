@@ -11,7 +11,8 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri",
-    "build:mac": "APPLE_SIGNING_IDENTITY=\"${MAKERMON_SIGN_IDENTITY:-segv.net Maker Builder}\" CI=true tauri build --target aarch64-apple-darwin"
+    "ffmpeg": "bash scripts/build-ffmpeg.sh",
+    "build:mac": "bash scripts/build-ffmpeg.sh aarch64-apple-darwin && APPLE_SIGNING_IDENTITY=\"${MAKERMON_SIGN_IDENTITY:-segv.net Maker Builder}\" CI=true tauri build --target aarch64-apple-darwin --config src-tauri/tauri.ffmpeg.conf.json"
   },
   "license": "MIT",
   "dependencies": {

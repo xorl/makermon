@@ -7,7 +7,7 @@
 
 # MakerMon
 
-Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, and network-connected GRBL 1.1 CNC machines. It sends desktop notifications and, if you set it up, Discord messages when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
+Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, FluidNC and other network-connected GRBL 1.1 CNC machines. It sends desktop notifications and, if you set it up, Discord messages when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
 
 ```sh
 npm install
@@ -22,7 +22,10 @@ cd src-tauri && cargo test
 |---|---|---|
 | Bambu P1S | MQTT over TLS on port 8883 (user `bblp`), camera over TLS on port 6000 | IP, serial number, LAN access code (on the printer: Settings → Network). Discovered automatically over SSDP (UDP 2021). |
 | Klipper (U1/Fluidd) | Moonraker HTTP, polled every 3 s; camera = Fluidd's first webcam snapshot | URL, e.g. `http://ip:7125` (or `http://ip` through Fluidd). Found by scanning the local /24 network. |
-| GRBL 1.1 | TCP (telnet bridge such as FluidNC, grblHAL or ESP3D, usually port 23) or UDP; sends only the `?` status query | host and port. Run → Idle after ≥30 s counts as "finished" (`MIN_JOB` in `printers.rs`). |
+| FluidNC | Telnet on port 23; sends only the `?` status query, so it can watch a job gSender is streaming | host (`fluidnc.local` or IP). Jobs run from its SD card / flash report `SD:<percent>,<file>`, so they get the file name, progress, time left and a real finished-or-cancelled result. Streamed jobs work like GRBL below. Found by **scan network**. |
+| GRBL 1.1 | TCP (telnet bridge such as grblHAL or ESP3D, usually port 23) or UDP; sends only the `?` status query | host and port. Run → Idle after ≥30 s counts as "finished" (`MIN_JOB` in `printers.rs`). Bridges on port 23 are found by **scan network**. |
+
+Every machine can also have one **extra camera**, see [Extra camera](#extra-camera).
 
 ## Progress alerts
 
@@ -34,7 +37,7 @@ Desktop alerts use the OS notification centre: Notification Center on macOS, toa
 - **Bed cooled:** after a job, "bed cooled to 34°, ready to remove the part" once the bed drops below 35 °C. Only jobs that heated the bed past that (+5 °C) count, so cold-plate prints and CNC jobs never alert.
 - **Stuck job:** a running job that shows no progress for 30 min. Progress %, layer and (GRBL) position all count as movement, so a long Bambu print with slow whole-% steps doesn't false-alarm while layers advance.
 
-Discord is an optional extra on top, in its own **discord** box under Config: once a webhook is saved, tick **post alerts to discord**, then pick which alerts go there (job finished, progress marks, failed, cancelled, paused, CNC alarm, stuck, bed cooled, maintenance due, smart plug failed). All are on by default. These switches only affect Discord, not desktop alerts. Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it.
+Discord is an optional extra on top, in its own **discord** box under Config: once a webhook is saved, tick **post alerts to discord**, then pick which alerts go there (job finished, progress marks, failed, cancelled, paused, CNC alarm, stuck, bed cooled, maintenance due, smart plug failed). All are on by default. These switches only affect Discord, not desktop alerts. Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it; FluidNC jobs run from its SD card do report progress.
 
 On macOS MakerMon opts out of App Nap, so a hidden window doesn't slow its checks down. The Mac can still sleep normally; nothing runs while it's asleep.
 
@@ -74,6 +77,20 @@ All of this is saved per device in `shop.json` next to `devices.json`. Run hours
 Safety rule (in `printers::check`): jog, home, unlock and console G-code are refused while a job is running. On GRBL, extra lines would also break gSender's stream. Pause, resume, stop and overrides always work. Commands are refused while a device is offline, so nothing queues up to run later.
 
 Bambu: recent firmware only accepts LAN control commands with LAN Only and Developer Mode turned on.
+
+## Extra camera
+
+Each machine's page has an **extra camera** box: one more camera per machine, such as one on the bed or the bit, or the only camera of a CNC.
+
+- **ONVIF:** enter the camera's address (or use **find onvif cameras**, a WS-Discovery search of the LAN) plus its username and password. MakerMon asks the camera for its stream and snapshot addresses. Live view uses the second profile (usually the low-resolution substream) to save CPU; thumbnails and Discord photos use the camera's snapshot, which needs no decoding.
+- **RTSP:** the stream URL, e.g. `rtsp://192.168.1.80:554/stream2`, with the username and password in their own fields. A substream is lighter than the full-resolution stream.
+- **HTTP:** a JPEG snapshot URL or an MJPEG stream.
+
+The password is stored in the system keychain with the other secrets. If the machine has a camera of its own, both show on its page, and **use for thumbnails and Discord photos** picks which one is used for those; a machine without its own camera uses the extra one.
+
+RTSP video is decoded by an **ffmpeg bundled with MakerMon**, so nothing needs installing. It's built by `scripts/build-ffmpeg.sh` from the official source, pinned and checksum-checked in `scripts/ffmpeg.env`, with only what a camera needs (RTSP/RTP in, H.264/H.265/MJPEG decoding, scaling, JPEG out): a few MB, LGPL-only, and little attack surface. Release builds use only that copy, never an older system ffmpeg; `npm run tauri dev` falls back to one on the PATH or from Homebrew.
+
+**Updating ffmpeg** (do it for security releases): set the new version and its SHA-256 in `scripts/ffmpeg.env` (check the release's signature first, as described there), commit, and run the release workflow; CI rebuilds it. Locally, `npm run build:mac` builds it too (first time a few minutes, then cached by version).
 
 ## macOS signing (fewer Keychain prompts)
 
@@ -126,7 +143,7 @@ Pick one under Config → Appearance: Vesper (default; [raunofreiberg/vesper](ht
 
 - Job history: `history.jsonl`, jobs in progress: `jobs.json`, workshop extras: `shop.json` (same folder).
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
-- Secrets (Bambu access codes, Moonraker API keys, the Discord webhook URL) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
+- Secrets (Bambu access codes, Moonraker API keys, extra-camera passwords, the Discord webhook URL) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
 
 ## Releases (GitHub Actions)
 
@@ -136,4 +153,4 @@ Pick one under Config → Appearance: Vesper (default; [raunofreiberg/vesper](ht
 2. Actions → **release** → **Run workflow** (on `main`). tauri-action creates the `vX.Y.Z` tag.
 3. When both builds finish, a **draft** release appears with the macOS `.dmg` (Apple Silicon only) and the Windows `.msi` / `-setup.exe`. Try them, then click Publish.
 
-Builds are cached as much as possible: Rust build output, node_modules, and the Windows installer tools. The release runs from `main` and not from a tag push because a new tag can't read the previous release's cache. Caches unused for 7 days are deleted, so the first release after a break is a full build. The builds are unsigned: on macOS go to Privacy & Security → **Open Anyway**; on Windows choose SmartScreen → More info → **Run anyway**.
+Builds are cached as much as possible: Rust build output, node_modules, the Windows installer tools and the bundled ffmpeg (rebuilt only when `scripts/ffmpeg.env` changes; Windows' is cross-compiled on a Linux runner). The release runs from `main` and not from a tag push because a new tag can't read the previous release's cache. Caches unused for 7 days are deleted, so the first release after a break is a full build. The builds are unsigned: on macOS go to Privacy & Security → **Open Anyway**; on Windows choose SmartScreen → More info → **Run anyway**.

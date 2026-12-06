@@ -1,3 +1,4 @@
+mod cams;
 mod codes;
 mod discover;
 mod printers;
@@ -26,9 +27,35 @@ use tauri_plugin_notification::NotificationExt;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Device {
-    Bambu { id: String, name: String, host: String, serial: String },
-    Moonraker { id: String, name: String, url: String },
-    Grbl { id: String, name: String, host: String, port: u16, #[serde(default)] udp: bool, camera_url: Option<String> },
+    Bambu {
+        id: String,
+        name: String,
+        host: String,
+        serial: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cam: Option<cams::Cam>,
+    },
+    Moonraker {
+        id: String,
+        name: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cam: Option<cams::Cam>,
+    },
+    Grbl {
+        id: String,
+        name: String,
+        host: String,
+        port: u16,
+        #[serde(default)]
+        udp: bool,
+        camera_url: Option<String>,
+        /// Added as FluidNC (labels it; the protocol is the same GRBL one).
+        #[serde(default)]
+        fluidnc: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cam: Option<cams::Cam>,
+    },
 }
 impl Device {
     fn id(&self) -> &str {
@@ -40,6 +67,21 @@ impl Device {
         match self {
             Self::Bambu { name, .. } | Self::Moonraker { name, .. } | Self::Grbl { name, .. } => name,
         }
+    }
+    /// The extra (RTSP/ONVIF/HTTP) camera.
+    fn cam(&self) -> Option<&cams::Cam> {
+        match self {
+            Self::Bambu { cam, .. } | Self::Moonraker { cam, .. } | Self::Grbl { cam, .. } => cam.as_ref(),
+        }
+    }
+    fn cam_mut(&mut self) -> &mut Option<cams::Cam> {
+        match self {
+            Self::Bambu { cam, .. } | Self::Moonraker { cam, .. } | Self::Grbl { cam, .. } => cam,
+        }
+    }
+    /// Has a camera of its own (printers do; a CNC only with a camera URL).
+    fn builtin_cam(&self) -> bool {
+        !matches!(self, Self::Grbl { camera_url: None, .. })
     }
 }
 
@@ -182,6 +224,10 @@ const DISCORD: &str = "discord_webhook";
 fn device_key(id: &str) -> String {
     format!("device:{id}")
 }
+/// The extra camera's password.
+fn cam_key(id: &str) -> String {
+    format!("cam:{id}")
+}
 // All secrets live in ONE credential-store item ("makermon"/"secrets", a JSON map), read once at launch and
 // cached: one macOS Keychain prompt per app build instead of one per secret per read.
 // ponytail: Windows caps one credential at 2560 bytes, about 15 Discord-webhook-sized secrets; split the map if that's ever hit.
@@ -293,13 +339,13 @@ fn start(app: &AppHandle, d: Device) {
     let a = app.clone();
     let on = move |s: Status| on_status(&a, s);
     let task = match d {
-        Device::Bambu { id, name, host, serial } => {
+        Device::Bambu { id, name, host, serial, .. } => {
             let (client, el) = printers::bambu_client(&id, &host, get_secret(&device_key(&id)).unwrap_or_default());
             let ctl = Ctl::Bambu { client: client.clone(), serial: serial.clone() };
             app.state::<Mon>().ctl.lock().unwrap().insert(id.clone(), ctl);
             spawn(printers::bambu(id, name, serial, client, el, on))
         }
-        Device::Moonraker { id, name, url } => {
+        Device::Moonraker { id, name, url, .. } => {
             let key = get_secret(&device_key(&id));
             spawn(printers::moonraker(id, name, url, key, app.state::<Mon>().http.clone(), on))
         }
@@ -617,7 +663,7 @@ fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Res
         }
         Device::Grbl { id, host, port, camera_url, .. } => {
             if host.trim().is_empty() || *port == 0 {
-                return Err("GRBL machines need a host and port (telnet bridges usually use 23)".into());
+                return Err("GRBL / FluidNC machines need a host and port (telnet is usually 23)".into());
             }
             *camera_url = camera_url.take().filter(|u| !u.trim().is_empty());
             if let Some(u) = camera_url {
@@ -625,6 +671,9 @@ fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Res
             }
             *id = new_id.clone();
         }
+    }
+    if let Some(c) = device.cam() {
+        cams::validate(c)?;
     }
     set_secret(&device_key(&new_id), secret.as_deref())?;
     app.state::<Mon>().devices.lock().unwrap().push(device.clone());
@@ -642,6 +691,10 @@ fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
             t.abort();
         }
     }
+    if let Some(t) = mon.cams.lock().unwrap().remove(&format!("{id}#2")) {
+        t.abort();
+    }
+    set_secret(&cam_key(&id), None)?;
     mon.statuses.lock().unwrap().remove(&id);
     mon.ctl.lock().unwrap().remove(&id);
     let open = mon.jobs.lock().unwrap().remove(&id);
@@ -667,9 +720,16 @@ async fn discover(app: AppHandle) -> Result<Vec<discover::Found>, String> {
 }
 
 /// Feed camera frames to `on_frame` until it returns false. One code path for live view and thumbnails.
+/// `id` is a device id (its own camera, or the extra one when it has none) or `<device id>#2` (the extra camera).
 async fn camera(app: &AppHandle, id: &str, live: bool, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
     let mon = app.state::<Mon>();
+    let (id, extra) = id.strip_suffix("#2").map_or((id, false), |d| (d, true));
     let dev = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
+    if extra || !dev.builtin_cam() {
+        let cam = dev.cam().cloned().ok_or("no camera")?;
+        let pass = get_secret(&cam_key(id)).unwrap_or_default();
+        return cams::stream(&mon.http, &cam, &pass, live, on_frame).await;
+    }
     let secret = get_secret(&device_key(id));
     match dev {
         Device::Bambu { host, .. } => printers::bambu_camera(&host, &secret.unwrap_or_default(), on_frame).await.map_err(|e| e.to_string()),
@@ -685,10 +745,17 @@ async fn snapshot(app: AppHandle, id: String) -> Result<Response, String> {
     grab(&app, &id).await.map(Response::new)
 }
 
-/// One camera frame (JPEG), 10 s max.
+/// One camera frame (JPEG), 10 s max, from the machine's photo camera: its own, or the extra one when
+/// it has none or that one is ticked for photos.
 async fn grab(app: &AppHandle, id: &str) -> Result<Vec<u8>, String> {
+    let extra = {
+        let mon = app.state::<Mon>();
+        let devs = mon.devices.lock().unwrap();
+        devs.iter().find(|d| d.id() == id).is_some_and(|d| d.cam().is_some_and(|c| c.photos || !d.builtin_cam()))
+    };
+    let id = if extra { format!("{id}#2") } else { id.to_string() };
     let mut jpg = None;
-    let cam = camera(app, id, false, |f| { jpg = Some(f); false });
+    let cam = camera(app, &id, false, |f| { jpg = Some(f); false });
     tokio::time::timeout(std::time::Duration::from_secs(10), cam).await.map_err(|_| "camera timed out")??;
     jpg.ok_or_else(|| "no frame".into())
 }
@@ -742,6 +809,53 @@ async fn webrtc_signal(app: AppHandle, id: String, mut body: serde_json::Value) 
         body["iceServers"] = serde_json::json!([]); // LAN only: no public STUN server
     }
     printers::moonraker_webrtc(&mon.http, &url, get_secret(&device_key(&id)).as_deref(), &body).await
+}
+
+/// Add, change or remove (None) a machine's extra camera. `password`: None keeps the stored one.
+#[tauri::command]
+fn set_camera(app: AppHandle, id: String, cam: Option<cams::Cam>, password: Option<String>) -> Result<Device, String> {
+    let cam = cam.map(|mut c| {
+        (c.url, c.user) = (c.url.trim().to_string(), c.user.trim().to_string());
+        c
+    });
+    if let Some(c) = &cam {
+        cams::validate(c)?;
+    }
+    let mon = app.state::<Mon>();
+    let dev = {
+        let mut devs = mon.devices.lock().unwrap();
+        let d = devs.iter_mut().find(|d| d.id() == id).ok_or("unknown device")?;
+        if let Some(old) = d.cam() {
+            cams::forget(old);
+        }
+        *d.cam_mut() = cam.clone();
+        d.clone()
+    };
+    save(&app)?;
+    match (&cam, password) {
+        (None, _) => set_secret(&cam_key(&id), None)?,
+        (Some(_), Some(p)) => set_secret(&cam_key(&id), Some(&p))?,
+        (Some(_), None) => {}
+    }
+    for key in [format!("{id}#2"), id.clone()] {
+        mon.cam_failed.lock().unwrap().remove(&key);
+    }
+    if let Some(t) = mon.cams.lock().unwrap().remove(&format!("{id}#2")) {
+        t.abort(); // restart with the new settings
+    }
+    Ok(dev)
+}
+
+/// ONVIF cameras on the LAN (WS-Discovery, ~3 s).
+#[tauri::command]
+async fn find_cameras() -> Result<Vec<cams::FoundCam>, String> {
+    cams::discover().await
+}
+
+/// Whether RTSP can be decoded (the bundled ffmpeg is there).
+#[tauri::command]
+fn ffmpeg_available() -> bool {
+    cams::ffmpeg().is_some()
 }
 
 #[tauri::command]
@@ -975,7 +1089,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
-            get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history
+            get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history,
+            set_camera, find_cameras, ffmpeg_available
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

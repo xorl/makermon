@@ -395,7 +395,7 @@ pub async fn http_camera(http: &reqwest::Client, url: reqwest::Url, mut on_frame
 
 /// Cut the first complete JPEG (SOI FFD8 … EOI FFD9) out of an MJPEG byte stream, dropping the multipart headers before it.
 /// ponytail: marker scan, not the part's Content-Length; a JPEG with an embedded EXIF thumbnail would be cut short.
-fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     let start = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
     let end = start + 2 + buf[start + 2..].windows(2).position(|w| w == [0xFF, 0xD9])? + 2;
     let jpg = buf[start..end].to_vec();
@@ -406,6 +406,8 @@ fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 // ---------- GRBL 1.1 CNC over TCP (FluidNC / grblHAL / ESP3D telnet bridges) or UDP ----------
 // Monitor only: we just send the realtime `?` status query, which is safe even while gSender streams a job,
 // as long as the bridge accepts a second client (FluidNC and grblHAL do; many ESP3D builds allow one).
+// FluidNC extra: a job run from its SD card / flash adds `|SD:<percent>,<path>` to the status report, so those
+// jobs get a file name, progress, an ETA and a real finished/cancelled result instead of the Run → Idle guess.
 
 /// GRBL has no notion of a "job"; Run → Idle after this long counts as finished, shorter is a jog/MDI move.
 /// ponytail: calibration knob, tune if short jobs go unnoticed or long manual moves notify.
@@ -416,7 +418,7 @@ const SILENCE: Duration = Duration::from_secs(5);
 pub type Cmds = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
 
 pub async fn grbl(id: String, name: String, host: String, port: u16, udp: bool, mut cmds: Cmds, on: impl Fn(Status)) {
-    let mut m = Grbl { last: Status { id, name, ..Default::default() }, wco: [0.0; 3], run_since: None };
+    let mut m = Grbl { last: Status { id, name, ..Default::default() }, ..Default::default() };
     loop {
         while cmds.try_recv().is_ok() {} // never replay a jog queued while we were disconnected
         let res = if udp { grbl_udp(&host, port, &mut m, &mut cmds, &on).await } else { grbl_tcp(&host, port, &mut m, &mut cmds, &on).await };
@@ -470,10 +472,13 @@ async fn grbl_udp(host: &str, port: u16, m: &mut Grbl, cmds: &mut Cmds, on: &imp
     }
 }
 
+#[derive(Default)]
 struct Grbl {
     last: Status,
     wco: [f64; 3],
     run_since: Option<Instant>,
+    /// The running job is a FluidNC SD/flash file job (status reports carry `SD:`).
+    sd_job: bool,
 }
 
 impl Grbl {
@@ -484,13 +489,22 @@ impl Grbl {
             self.last.error = Some(crate::codes::grbl(line));
             return false;
         }
+        // FluidNC: [MSG:ERR: SD card not found]
+        if let Some(m) = line.strip_prefix("[MSG:ERR:").and_then(|m| m.strip_suffix(']')) {
+            self.last.error = Some(m.trim().to_string());
+            return false;
+        }
         // <Run|MPos:1.000,2.000,0.000|FS:500,8000|WCO:0.000,0.000,0.000>
         let Some(body) = line.strip_prefix('<').and_then(|l| l.strip_suffix('>')) else { return false };
         let mut fields = body.split('|');
         let raw = fields.next().unwrap_or("").split(':').next().unwrap_or(""); // "Hold:0" -> "Hold"
-        let (mut mpos, mut wpos) = (None, None);
+        let (mut mpos, mut wpos, mut sd) = (None, None, None);
         for f in fields {
             let Some((k, v)) = f.split_once(':') else { continue };
+            if k == "SD" {
+                sd = Some(v.to_string()); // "45.50,/sd/part.nc"
+                continue;
+            }
             let n: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
             match k {
                 "MPos" => mpos = Some(n),
@@ -516,12 +530,16 @@ impl Grbl {
                 if self.run_since.is_none() {
                     self.run_since = Some(Instant::now());
                     self.last.error = None;
+                    (self.sd_job, self.last.progress, self.last.remaining_min, self.last.file) = (false, None, None, None);
                 }
                 "printing".into()
             }
             "Hold" | "Door" => "paused".into(),
             "Alarm" => "alarm".into(),
             "Idle" => match prev {
+                // A file job knows how far it got: reading the whole file means finished, anything less was stopped.
+                // FluidNC's % counts bytes read, which reaches 100 while the last buffered moves still run.
+                "printing" | "paused" if self.sd_job => if self.last.progress.unwrap_or(0.0) >= 99.0 { "done" } else { "cancelled" }.into(),
                 "printing" if self.run_since.is_some_and(|t| t.elapsed() >= MIN_JOB) => "done".into(),
                 "paused" => "cancelled".into(), // feed hold then soft reset
                 "done" | "cancelled" => prev.to_string(), // sticky until the next job, like the printers
@@ -529,6 +547,25 @@ impl Grbl {
             },
             other => other.to_lowercase(), // jog, home, check, sleep
         };
+        if let Some(v) = sd.filter(|_| matches!(raw, "Run" | "Hold" | "Door")) {
+            let (pct, path) = v.split_once(',').unwrap_or((&v, ""));
+            if let Ok(p) = pct.trim().parse::<f64>() {
+                let p = p.clamp(0.0, 100.0);
+                self.last.progress = Some(p);
+                // ETA from the pace so far; skip the first percent, it's mostly noise.
+                let ran = self.run_since.map_or(0.0, |t| t.elapsed().as_secs_f64() / 60.0);
+                self.last.remaining_min = (p >= 1.0 && p < 100.0).then(|| ran * (100.0 - p) / p);
+            }
+            if let Some(f) = path.trim().rsplit('/').next().filter(|f| !f.is_empty()) {
+                self.last.file = Some(f.to_string());
+            }
+            self.sd_job = true;
+        }
+        match state.as_str() {
+            "done" => (self.last.progress, self.last.remaining_min) = (Some(100.0).filter(|_| self.sd_job), None),
+            "idle" => (self.sd_job, self.last.progress, self.last.remaining_min) = (false, None, None),
+            _ => {}
+        }
         if !matches!(raw, "Run" | "Hold" | "Door") {
             self.run_since = None;
         }
@@ -747,7 +784,7 @@ mod tests {
 
     #[test]
     fn grbl_job_lifecycle() {
-        let mut g = Grbl { last: Status::default(), wco: [0.0; 3], run_since: None };
+        let mut g = Grbl::default();
         assert!(g.feed("<Idle|MPos:10.000,5.000,1.000|FS:0,0|WCO:2.000,1.000,0.500>"));
         assert_eq!((g.last.state.as_str(), g.last.pos.as_deref()), ("idle", Some("X8.000 Y4.000 Z0.500")));
         assert!(!g.feed("Grbl 1.1h ['$' for help]"));
@@ -779,6 +816,31 @@ mod tests {
         assert_eq!(g.last.state, "alarm");
         assert!(g.last.error.as_deref().unwrap().starts_with("ALARM:1 Hard limit"));
         assert_eq!(transition("printing", "alarm"), Some("raised an alarm"));
+    }
+
+    #[test]
+    fn fluidnc_sd_jobs() {
+        let mut g = Grbl::default();
+        g.feed("<Idle|MPos:0.000,0.000,0.000|FS:0,0>");
+        // an SD job: file, progress and ETA from the status report; short jobs still count (it's a real file)
+        g.feed("<Run|MPos:1.000,2.000,0.000|FS:1200,18000|SD:25.00,/sd/sign.nc>");
+        assert_eq!((g.last.state.as_str(), g.last.progress, g.last.file.as_deref()), ("printing", Some(25.0), Some("sign.nc")));
+        assert!(g.last.remaining_min.is_some());
+        g.feed("<Run|MPos:1.000,2.000,0.000|FS:1200,18000|SD:100.00,/sd/sign.nc>");
+        g.feed("<Idle|MPos:0.000,0.000,0.000|FS:0,0>");
+        assert_eq!((g.last.state.as_str(), g.last.progress, g.last.file.as_deref()), ("done", Some(100.0), Some("sign.nc")));
+        assert_eq!(g.last.remaining_min, None);
+
+        // stopped part-way = cancelled; the next job starts clean
+        g.feed("<Run|MPos:0,0,0|FS:900,0|SD:40.5,/sd/box.nc>");
+        assert_eq!(g.last.file.as_deref(), Some("box.nc"));
+        g.feed("<Idle|MPos:0,0,0|FS:0,0>");
+        assert_eq!(g.last.state, "cancelled");
+        g.feed("<Run|MPos:0,0,0|FS:500,0>"); // a jog/MDI move: no SD field, no leftover file or %
+        assert_eq!((g.last.progress, g.last.file.as_deref()), (None, None));
+
+        assert!(!g.feed("[MSG:ERR: SD card not found]"));
+        assert_eq!(g.last.error.as_deref(), Some("SD card not found"));
     }
 }
 

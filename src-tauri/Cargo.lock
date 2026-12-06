@@ -2277,13 +2277,16 @@ name = "makermon"
 version = "0.2.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.3.4",
  "keyring",
+ "md5",
  "objc2-foundation",
  "reqwest",
  "rumqttc",
  "rustls",
  "serde",
  "serde_json",
+ "sha1_smol",
  "socket2",
  "tauri",
  "tauri-build",
@@ -2303,6 +2306,12 @@ dependencies = [
  "tendril",
  "web_atoms",
 ]
+
+[[package]]
+name = "md5"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "memchr"
@@ -3730,6 +3739,12 @@ checksum = "b4eceb519ec34d8290aaf6e46f435102f2bfa63f22b05a144fb16ab266d3b198"
 dependencies = [
  "stable_deref_trait",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"

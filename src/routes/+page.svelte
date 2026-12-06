@@ -237,6 +237,11 @@
     if (selected && !gridLive) stopCam(selected);
     selected = null;
   }
+  // Any tab leaves the device page like [ < back ] does (and stops its camera), including DASHBOARD itself.
+  function goTab(t: typeof tab) {
+    close();
+    tab = t;
+  }
   async function ctl(action: { action: string; [k: string]: unknown }, text: string) {
     try {
       await invoke('control', { id: selected, action });
@@ -267,7 +272,7 @@
   // ---------- job history ----------
 
   const loadHistory = () => invoke<Job[]>('history').then((j) => (jobs = j)).catch(fail);
-  const RESULT: Record<string, string> = { done: 'finished', failed: 'failed', cancelled: 'cancelled', alarm: 'alarm', idle: 'stopped' };
+  const RESULT: Record<string, string> = { done: 'finished', failed: 'failed', cancelled: 'cancelled', alarm: 'alarm', idle: 'stopped', interrupted: 'interrupted' };
   const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
   const hCut = $derived(Date.now() / 1000 - hDays * 86400);
   const hJobs = $derived(jobs.filter((j) => (hDev === 'all' || j.device === hDev) && j.end >= hCut));
@@ -476,9 +481,9 @@
   <header>
     <div class="brand"><span class="prompt">&gt;_</span> MAKERMON<span class="cursor">█</span></div>
     <div class="tabs" role="tablist" aria-label="Sections">
-      <button role="tab" aria-selected={tab === 'dash'} onclick={() => (tab = 'dash')}>[ DASHBOARD ]</button>
-      <button role="tab" aria-selected={tab === 'history'} onclick={() => { tab = 'history'; loadHistory(); }}>[ HISTORY ]</button>
-      <button role="tab" aria-selected={tab === 'config'} onclick={() => (tab = 'config')}>[ CONFIG ]</button>
+      <button role="tab" aria-selected={tab === 'dash'} onclick={() => goTab('dash')}>[ DASHBOARD ]</button>
+      <button role="tab" aria-selected={tab === 'history'} onclick={() => { goTab('history'); loadHistory(); }}>[ HISTORY ]</button>
+      <button role="tab" aria-selected={tab === 'config'} onclick={() => goTab('config')}>[ CONFIG ]</button>
     </div>
     <div class="sys dim">
       NODES <b>{devices.length}</b> · RUN <b class="printing">{running}</b> · ALERT <b class={alerts ? 'failed' : ''}>{alerts}</b>
@@ -844,7 +849,7 @@
                   <td>{devices.find((d) => d.id === j.device)?.name ?? j.name}</td>
                   <td class="file">{j.file || '---'}</td>
                   <td>{dur(j.run_s)}{#if j.partial}<span class="dim" title="MakerMon started mid-job, so only part of it was seen"> +</span>{/if}</td>
-                  <td><span class="tag {j.result}">{RESULT[j.result] ?? j.result}</span></td>
+                  <td><span class="tag {j.result}" title={j.result === 'interrupted' ? 'MakerMon lost track of this job: the machine came back without it (power cut, reboot) or stayed offline for a day. Ends when it was last seen.' : undefined}>{RESULT[j.result] ?? j.result}</span></td>
                 </tr>
               {/each}
             </tbody>
@@ -1191,5 +1196,5 @@
   th { text-align: left; color: var(--dim); font-weight: normal; border-bottom: 1px solid var(--line); padding: .3rem .4rem; }
   td { border-bottom: 1px dashed var(--line); padding: .3rem .4rem; }
   td.file { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tag.done { color: var(--ok); } .tag.failed, .tag.alarm { color: var(--err); } .tag.cancelled, .tag.idle { color: var(--warn); }
+  .tag.done { color: var(--ok); } .tag.failed, .tag.alarm { color: var(--err); } .tag.cancelled, .tag.idle, .tag.interrupted { color: var(--warn); }
 </style>

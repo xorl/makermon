@@ -149,6 +149,67 @@ pub struct Job {
     pub partial: bool,
 }
 
+/// A job in progress, kept in jobs.json so a restart (power cut, crash, update) picks it back up.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Open {
+    pub job: Job,
+    /// Running seconds counted so far (paused and unseen time excluded).
+    pub run: f64,
+    /// Unix seconds when the job was last seen running or paused.
+    pub seen: u64,
+}
+
+/// An open job whose machine stays offline this long is closed as interrupted.
+pub const STALE_S: u64 = 24 * 3600;
+/// Not seen for longer than this: part of the job went unwatched, so it's marked partial.
+const MISSED_S: u64 = 120;
+
+/// Moves a device's open job along by one status. `ran`: running seconds since the previous status.
+/// Returns the job to append to history, if one ended (or was lost), and whether a new job started.
+/// "interrupted" = MakerMon lost sight of the job and the machine came back without it: power cut, reboot,
+/// or a different job already on it. It ends when the job was last seen.
+pub fn track(open: &mut Option<Open>, prev: &Status, new: &Status, ran: f64, now: u64) -> (Option<Job>, bool) {
+    fn close(o: Open, result: &str, end: u64) -> Job {
+        let mut j = o.job;
+        j.end = end.max(j.start);
+        j.run_s = o.run as u64;
+        j.result = result.into();
+        j
+    }
+    let lost = |o: Open| {
+        let seen = o.seen;
+        close(o, "interrupted", seen)
+    };
+    if !new.online {
+        let stale = open.as_ref().is_some_and(|o| now.saturating_sub(o.seen) > STALE_S);
+        return (if stale { open.take().map(lost) } else { None }, false);
+    }
+    let file = new.file.clone().unwrap_or_default();
+    let same = |o: &Open| o.job.file.is_empty() || file.is_empty() || o.job.file == file;
+    if job(&new.state) {
+        if let Some(o) = open.as_mut().filter(|o| same(o)) {
+            o.run += ran;
+            if now.saturating_sub(o.seen) > MISSED_S {
+                o.job.partial = true; // MakerMon or the machine was away for part of it
+            }
+            o.seen = now;
+            if o.job.file.is_empty() {
+                o.job.file = file;
+            }
+            return (None, false);
+        }
+        let gone = open.take().map(lost); // a different job is running now
+        let saw_start = prev.online && !prev.state.is_empty() && !job(&prev.state);
+        let job = Job { device: new.id.clone(), name: new.name.clone(), file, start: now, end: 0, run_s: 0, result: String::new(), partial: !saw_start };
+        *open = Some(Open { job, run: 0.0, seen: now });
+        return (gone, true);
+    }
+    let Some(o) = open.take() else { return (None, false) };
+    let watched = prev.online && job(&prev.state) && now.saturating_sub(o.seen) <= MISSED_S;
+    let finished = matches!(new.state.as_str(), "done" | "failed" | "cancelled" | "alarm") && same(&o);
+    (Some(if watched || finished { close(o, &new.state.clone(), now) } else { lost(o) }), false)
+}
+
 pub fn csv(jobs: &[Job]) -> String {
     let q = |s: &str| if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
     let mut out = String::from("device,file,start_unix,end_unix,run_minutes,result,partial\n");
@@ -277,5 +338,54 @@ mod tests {
 
         let j = Job { device: "1".into(), name: "P1S".into(), file: "a, \"b\".gcode".into(), start: 1, end: 61, run_s: 60, result: "done".into(), partial: false };
         assert_eq!(csv(&[j]).lines().nth(1).unwrap(), "P1S,\"a, \"\"b\"\".gcode\",1,61,1.0,done,false");
+    }
+
+    fn st(online: bool, state: &str, file: &str) -> Status {
+        Status { id: "1".into(), name: "P1S".into(), online, state: state.into(), file: Some(file.into()).filter(|f: &String| !f.is_empty()), ..Default::default() }
+    }
+
+    #[test]
+    fn job_tracking() {
+        let mut open = None;
+        // watched start → run → finish
+        assert!(track(&mut open, &st(true, "idle", ""), &st(true, "printing", "a"), 0.0, 100).1);
+        assert!(track(&mut open, &st(true, "printing", "a"), &st(true, "printing", "a"), 3.0, 103).0.is_none());
+        let j = track(&mut open, &st(true, "printing", "a"), &st(true, "done", "a"), 3.0, 106).0.unwrap();
+        assert_eq!((j.result.as_str(), j.start, j.end, j.run_s, j.partial), ("done", 100, 106, 3, false));
+        assert!(open.is_none());
+
+        // stopped by hand while watched: keeps the machine's state (idle = "stopped")
+        track(&mut open, &st(true, "idle", ""), &st(true, "printing", "a"), 0.0, 0);
+        assert_eq!(track(&mut open, &st(true, "printing", "a"), &st(true, "idle", ""), 0.0, 10).0.unwrap().result, "idle");
+
+        // power cut: MakerMon restarts (prev = nothing seen yet) and the printer is idle → interrupted at last sighting
+        track(&mut open, &st(true, "idle", ""), &st(true, "printing", "a"), 0.0, 0);
+        track(&mut open, &st(true, "printing", "a"), &st(true, "printing", "a"), 60.0, 60);
+        let j = track(&mut open, &Status::default(), &st(true, "idle", ""), 0.0, 5000).0.unwrap();
+        assert_eq!((j.result.as_str(), j.end, j.run_s), ("interrupted", 60, 60));
+
+        // machine blinks off and comes back idle while MakerMon kept running → interrupted too
+        track(&mut open, &st(true, "idle", ""), &st(true, "printing", "a"), 0.0, 0);
+        assert!(track(&mut open, &st(true, "printing", "a"), &st(false, "printing", "a"), 0.0, 30).0.is_none());
+        assert_eq!(track(&mut open, &st(false, "printing", "a"), &st(true, "idle", ""), 0.0, 400).0.unwrap().result, "interrupted");
+
+        // finished while unseen (same file): keeps its real result
+        track(&mut open, &st(true, "idle", ""), &st(true, "printing", "a"), 0.0, 0);
+        assert_eq!(track(&mut open, &Status::default(), &st(true, "done", "a"), 0.0, 9000).0.unwrap().result, "done");
+
+        // MakerMon restarts mid-job: same job carries on, marked partial (the gap wasn't counted)
+        track(&mut open, &st(true, "idle", ""), &st(true, "printing", "a"), 0.0, 0);
+        assert!(!track(&mut open, &Status::default(), &st(true, "printing", "a"), 0.0, 600).1);
+        assert!(open.as_ref().unwrap().job.partial && open.as_ref().unwrap().job.start == 0);
+
+        // came back running a different file: old one interrupted, new one starts (partial: start unseen)
+        let (gone, started) = track(&mut open, &Status::default(), &st(true, "printing", "b"), 0.0, 700);
+        assert_eq!((gone.unwrap().result.as_str(), started), ("interrupted", true));
+        assert!(open.as_ref().unwrap().job.partial);
+
+        // offline for over a day: closed as interrupted
+        assert!(track(&mut open, &st(true, "printing", "b"), &st(false, "printing", "b"), 0.0, 700 + STALE_S).0.is_none());
+        assert_eq!(track(&mut open, &st(false, "printing", "b"), &st(false, "printing", "b"), 0.0, 701 + STALE_S).0.unwrap().result, "interrupted");
+        assert!(open.is_none());
     }
 }

@@ -67,8 +67,10 @@ struct Mon {
     /// Newer GitHub release found by the update check: (version tag, release page URL).
     update: Mutex<Option<(String, String)>>,
     watch: Mutex<HashMap<String, shop::Watch>>,
-    /// Jobs in progress: (record so far, run hours at its start).
-    jobs: Mutex<HashMap<String, (shop::Job, f64)>>,
+    /// Jobs in progress, mirrored to jobs.json so a power cut or restart doesn't lose them.
+    jobs: Mutex<HashMap<String, shop::Open>>,
+    /// Last mid-job save of jobs.json + shop.json.
+    checkpoint: Mutex<Option<std::time::Instant>>,
     http: reqwest::Client,
 }
 
@@ -247,9 +249,27 @@ fn shop_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 fn save_shop(app: &AppHandle) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&*app.state::<Mon>().shop.lock().unwrap()).unwrap();
-    let path = shop_path(app)?;
+    write_atomic(&shop_path(app)?, json.as_bytes())
+}
+/// Write to a temp file, flush it to disk, then rename over the old one, so a power cut mid-save leaves
+/// either the old file or the new one, never half of each (a corrupt shop.json would stop the app starting).
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(data).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+fn jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("jobs.json"))
+}
+fn save_jobs(app: &AppHandle) {
+    let json = serde_json::to_string_pretty(&*app.state::<Mon>().jobs.lock().unwrap()).unwrap();
+    if let Err(e) = jobs_path(app).and_then(|p| write_atomic(&p, json.as_bytes())) {
+        eprintln!("jobs.json: {e}");
+    }
 }
 fn write_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
     let path = settings_path(app)?;
@@ -330,20 +350,29 @@ fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
     let mon = app.state::<Mon>();
     let now = std::time::Instant::now();
     let gap = mon.seen.lock().unwrap().insert(new.id.clone(), now).map(|t| now - t);
-    // ponytail: hours are saved when a job stops, so a crash mid-job loses that job's time.
+    let running = new.online && prev.state == "printing" && new.state == "printing";
+    let ran = gap.filter(|g| running && g.as_secs() < 120).map_or(0.0, |g| g.as_secs_f64());
     let (due, plugs) = {
         let mut shops = mon.shop.lock().unwrap();
         let shop = shops.entry(new.id.clone()).or_default();
-        let running = new.online && prev.state == "printing" && new.state == "printing";
-        let due = match gap.filter(|g| running && g.as_secs() < 120) {
-            Some(g) => shop::tick(shop, g.as_secs_f64() / 3600.0),
-            None => vec![],
-        };
+        let due = if ran > 0.0 { shop::tick(shop, ran / 3600.0) } else { vec![] };
         let events = if new.online { shop::events(&prev.state, &new.state) } else { vec![] };
-        record_job(app, &events, prev, new, shop.hours);
         (due, shop.plugs.iter().filter(|p| events.contains(&p.event)).cloned().collect::<Vec<_>>())
     };
-    if prev.state == "printing" && new.state != "printing" || !due.is_empty() {
+    record_job(app, prev, new, ran);
+    // Mid-job checkpoint once a minute, so a power cut loses at most a minute of run time and job history.
+    let checkpoint = running && {
+        let mut last = mon.checkpoint.lock().unwrap();
+        let due = last.is_none_or(|t| t.elapsed().as_secs() >= 60);
+        if due {
+            *last = Some(now);
+        }
+        due
+    };
+    if checkpoint {
+        save_jobs(app);
+    }
+    if prev.state == "printing" && new.state != "printing" || !due.is_empty() || checkpoint {
         if let Err(e) = save_shop(app) {
             eprintln!("shop.json: {e}");
         }
@@ -366,39 +395,46 @@ fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
     }
 }
 
-/// Job history: remember a job when it starts, append it to history.jsonl when it ends.
-fn record_job(app: &AppHandle, events: &[shop::Event], prev: &Status, new: &Status, hours: f64) {
+/// Job history: track the job in progress (jobs.json) and append it to history.jsonl when it ends or is lost.
+fn record_job(app: &AppHandle, prev: &Status, new: &Status, ran: f64) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let mon = app.state::<Mon>();
-    let mut jobs = mon.jobs.lock().unwrap();
-    if events.contains(&shop::Event::Start) {
-        let job = shop::Job {
-            device: new.id.clone(), name: new.name.clone(), file: new.file.clone().unwrap_or_default(),
-            start: now, end: 0, run_s: 0, result: String::new(), partial: prev.state.is_empty(),
-        };
-        jobs.insert(new.id.clone(), (job, hours));
+    let (done, started) = {
+        let mon = app.state::<Mon>();
+        let mut jobs = mon.jobs.lock().unwrap();
+        let mut open = jobs.remove(&new.id);
+        let r = shop::track(&mut open, prev, new, ran, now);
+        if let Some(o) = open {
+            jobs.insert(new.id.clone(), o);
+        }
+        r
+    };
+    if started || done.is_some() {
+        save_jobs(app);
     }
-    if !events.contains(&shop::Event::End) {
-        return;
+    if let Some(job) = done {
+        append_history(app, &job);
     }
-    let Some((mut job, h0)) = jobs.remove(&new.id) else { return };
-    drop(jobs);
-    job.end = now;
-    job.run_s = ((hours - h0) * 3600.0).max(0.0) as u64;
-    job.result = new.state.clone();
-    if job.file.is_empty() {
-        job.file = new.file.clone().or(prev.file.clone()).unwrap_or_default();
-    }
+}
+
+fn append_history(app: &AppHandle, job: &shop::Job) {
+    use std::io::{Read, Seek, SeekFrom, Write};
     // ponytail: append-only file read whole by the History tab; fine for years of jobs, rotate if it ever gets slow.
-    let line = serde_json::to_string(&job).unwrap() + "\n";
     let res = history_path(app).and_then(|p| {
-        use std::io::Write;
-        std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| e.to_string())
+        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p).map_err(|e| e.to_string())?;
+        // A power cut can leave a torn last line; start on a fresh one so this record isn't glued to it.
+        let mut last = [b'\n'];
+        if f.metadata().map_err(|e| e.to_string())?.len() > 0 {
+            f.seek(SeekFrom::End(-1)).and_then(|_| f.read_exact(&mut last)).map_err(|e| e.to_string())?;
+        }
+        let lead = if last[0] == b'\n' { "" } else { "\n" };
+        let line = format!("{lead}{}\n", serde_json::to_string(job).unwrap());
+        f.write_all(line.as_bytes()).and_then(|_| f.sync_data()).map_err(|e| e.to_string())
     });
     if let Err(e) = res {
         eprintln!("history.jsonl: {e}");
     }
-    let _ = app.emit("job", &job);
+    let _ = app.emit("job", job);
 }
 
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
@@ -608,6 +644,13 @@ fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
     }
     mon.statuses.lock().unwrap().remove(&id);
     mon.ctl.lock().unwrap().remove(&id);
+    let open = mon.jobs.lock().unwrap().remove(&id);
+    if let Some(o) = open {
+        let mut job = o.job;
+        (job.end, job.run_s, job.result) = (o.seen.max(job.start), o.run as u64, "interrupted".into());
+        save_jobs(&app);
+        append_history(&app, &job);
+    }
     mon.devices.lock().unwrap().retain(|d| d.id() != id);
     save(&app)?;
     if mon.shop.lock().unwrap().remove(&id).is_some() {
@@ -880,6 +923,15 @@ pub fn run() {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
+            }
+            // Jobs that were running when MakerMon last stopped. A bad file only costs those jobs, so it doesn't block startup.
+            match std::fs::read_to_string(jobs_path(&h)?) {
+                Ok(s) => match serde_json::from_str(&s) {
+                    Ok(jobs) => *h.state::<Mon>().jobs.lock().unwrap() = jobs,
+                    Err(e) => eprintln!("jobs.json ignored: {e}"),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("jobs.json: {e}"),
             }
             let cache = h.path().app_cache_dir()?.join("bambu_codes.json");
             spawn(codes::load_bambu(h.state::<Mon>().http.clone(), cache));

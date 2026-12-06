@@ -69,7 +69,7 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
 
 Dashboard → **live grid** streams every camera at once. The P1S allows only one viewer, so Bambu Studio or Handy will lose its feed.
 
-All of this is saved per device in `shop.json` next to `devices.json`. Run hours are saved when a job stops, so a crash mid-job loses that job's time.
+All of this is saved per device in `shop.json` next to `devices.json`. Run hours are saved when a job stops and every minute while one runs, so a power cut loses at most a minute.
 
 Safety rule (in `printers::check`): jog, home, unlock and console G-code are refused while a job is running. On GRBL, extra lines would also break gSender's stream. Pause, resume, stop and overrides always work. Commands are refused while a device is offline, so nothing queues up to run later.
 
@@ -96,13 +96,21 @@ The release workflow then signs the macOS build with it. Without the secrets it 
 
 ## Job history
 
-The **HISTORY** tab lists every job as it ends, for every machine: when it ended, the file, run time (paused time doesn't count) and the result (finished, failed, cancelled, alarm, stopped). Filter by machine and range (7 / 30 / 90 / 365 days) to see:
+The **HISTORY** tab lists every job as it ends, for every machine: when it ended, the file, run time (paused time doesn't count) and the result (finished, failed, cancelled, alarm, stopped, interrupted). Filter by machine and range (7 / 30 / 90 / 365 days) to see:
 
 - totals: jobs, run hours, % finished, average job length
 - a run-hours-per-day bar chart (hover a day for its hours and job count)
 - a per-machine table when showing all machines
 
-**export csv** saves `makermon-history.csv` to your Downloads folder, and **clear** (asks twice) deletes the history. It's kept in `history.jsonl` next to `devices.json`, one line per job. Jobs that MakerMon started watching mid-way are marked `+`, because only the part it saw is counted. A job's hours count on the day it ended. Nothing from before this version is recorded.
+**export csv** saves `makermon-history.csv` to your Downloads folder, and **clear** (asks twice) deletes the history. It's kept in `history.jsonl` next to `devices.json`, one line per job. Jobs that MakerMon started watching mid-way, or lost sight of for a while, are marked `+`, because only the part it saw is counted.
+
+**Power cuts:** the job in progress is saved to `jobs.json` when it starts and every minute while it runs (run hours in `shop.json` too), so a power cut or crash loses at most a minute. After a restart, or when a machine comes back online:
+- still running the same file: it's the same job, carried on (marked `+`)
+- showing finished / failed / cancelled for that file: recorded with that result
+- anything else (powered back up idle, or running a different file): recorded as **interrupted**, ending when it was last seen running
+- a machine that stays offline for 24 h has its job closed as interrupted.
+
+Files are written to a temporary file and then renamed over the old one, so a power cut mid-save can't leave a half-written file. A job's hours count on the day it ended. Nothing from before this version is recorded.
 
 ## Error messages
 
@@ -112,11 +120,11 @@ The **HISTORY** tab lists every job as it ends, for every machine: when it ended
 
 ## Themes
 
-Pick one under Config → Appearance: Matrix (default), Amber CRT, Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night or Solarized. They are CSS variables in `src/app.css`; to add a theme, copy a block there and add it to `THEMES` in `+page.svelte`.
+Pick one under Config → Appearance: Vesper (default; [raunofreiberg/vesper](https://github.com/raunofreiberg/vesper), MIT), Matrix, Amber CRT, Dracula, Nord, Gruvbox, Catppuccin, Tokyo Night or Solarized. They are CSS variables in `src/app.css`; to add a theme, copy a block there and add it to `THEMES` in `+page.svelte`.
 
 ## Where things are stored
 
-- Job history: `history.jsonl`, workshop extras: `shop.json` (same folder).
+- Job history: `history.jsonl`, jobs in progress: `jobs.json`, workshop extras: `shop.json` (same folder).
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
 - Secrets (Bambu access codes, Moonraker API keys, the Discord webhook URL) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
 

@@ -27,7 +27,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_menu_event(|app, e| match e.id().as_ref() {
             "quit" => app.exit(0),
-            "show" => show(app),
+            "toggle" if visible(app) => hide(app),
+            "toggle" => show(app),
             id => {
                 if let Some(dev) = id.strip_prefix("dev:") {
                     show(app);
@@ -63,10 +64,24 @@ pub fn show(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+    refresh(app);
+}
+
+pub fn hide(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    refresh(app);
+}
+
+/// On screen (shown and not minimized): the menu then offers Hide instead of Show.
+fn visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false))
 }
 
 /// Rebuild the menu when the visible text changed. Called on every status update, so it must be cheap.
 pub fn refresh(app: &AppHandle) {
+    let shown = visible(app); // before taking any lock: this round-trips to the main thread
     let mon = app.state::<Mon>();
     let rows: Vec<(String, String)> = {
         let devices = mon.devices.lock().unwrap();
@@ -80,7 +95,7 @@ pub fn refresh(app: &AppHandle) {
             .map(|p| format!("{p:.0}%"))
             .collect()
     };
-    let key = format!("{rows:?}{title:?}");
+    let key = format!("{rows:?}{title:?}{shown}");
     if *mon.tray_key.lock().unwrap() == key {
         return;
     }
@@ -94,7 +109,7 @@ pub fn refresh(app: &AppHandle) {
             menu.append(&MenuItem::with_id(app, format!("dev:{id}"), text, true, None::<&str>)?)?;
         }
         menu.append(&PredefinedMenuItem::separator(app)?)?;
-        menu.append(&MenuItem::with_id(app, "show", "Show MakerMon", true, None::<&str>)?)?;
+        menu.append(&MenuItem::with_id(app, "toggle", if shown { "Hide MakerMon" } else { "Show MakerMon" }, true, None::<&str>)?)?;
         menu.append(&MenuItem::with_id(app, "quit", "Quit MakerMon", true, None::<&str>)?)?;
         Ok(menu)
     };

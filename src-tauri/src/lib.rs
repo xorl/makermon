@@ -53,6 +53,8 @@ struct Mon {
     statuses: Mutex<HashMap<String, Status>>,
     tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     cams: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// When each device's live camera last gave up, so a manual retry can't hammer it.
+    cam_failed: Mutex<HashMap<String, std::time::Instant>>,
     ctl: Mutex<HashMap<String, Ctl>>,
     settings: Mutex<Settings>,
     /// Last text shown in the tray menu, to skip rebuilding it when nothing visible changed.
@@ -262,14 +264,14 @@ async fn discover(app: AppHandle) -> Result<Vec<discover::Found>, String> {
 }
 
 /// Feed camera frames to `on_frame` until it returns false. One code path for live view and thumbnails.
-async fn camera(app: &AppHandle, id: &str, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+async fn camera(app: &AppHandle, id: &str, live: bool, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
     let mon = app.state::<Mon>();
     let dev = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
     let secret = get_secret(&device_key(id));
     match dev {
         Device::Bambu { host, .. } => printers::bambu_camera(&host, &secret.unwrap_or_default(), on_frame).await.map_err(|e| e.to_string()),
-        Device::Moonraker { url, .. } => printers::moonraker_camera(&mon.http, &url, secret.as_deref(), on_frame).await,
-        Device::Grbl { camera_url: Some(u), .. } => printers::snapshot_loop(&mon.http, reqwest::Url::parse(&u).map_err(|e| e.to_string())?, on_frame).await,
+        Device::Moonraker { url, .. } => printers::moonraker_camera(&mon.http, &url, secret.as_deref(), live, on_frame).await,
+        Device::Grbl { camera_url: Some(u), .. } => printers::http_camera(&mon.http, reqwest::Url::parse(&u).map_err(|e| e.to_string())?, on_frame).await,
         Device::Grbl { camera_url: None, .. } => Err("no camera".into()),
     }
 }
@@ -278,19 +280,42 @@ async fn camera(app: &AppHandle, id: &str, on_frame: impl FnMut(Vec<u8>) -> bool
 #[tauri::command]
 async fn snapshot(app: AppHandle, id: String) -> Result<Response, String> {
     let mut jpg = None;
-    let grab = camera(&app, &id, |f| { jpg = Some(f); false });
+    let grab = camera(&app, &id, false, |f| { jpg = Some(f); false });
     tokio::time::timeout(std::time::Duration::from_secs(10), grab).await.map_err(|_| "camera timed out")??;
     jpg.map(Response::new).ok_or_else(|| "no frame".into())
 }
 
 /// Streams JPEG frames to the UI over a channel until camera_stop (or the UI drops the channel).
+const CAM_RETRIES: u32 = 5;
+/// Minimum gap between giving up and a manual retry.
+const CAM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[tauri::command]
 fn camera_start(app: AppHandle, id: String, frames: Channel<Response>) -> Result<(), String> {
+    if let Some(t) = app.state::<Mon>().cam_failed.lock().unwrap().get(&id) {
+        let left = CAM_COOLDOWN.saturating_sub(t.elapsed()).as_secs();
+        if left > 0 {
+            return Err(format!("camera: wait {left}s before retrying"));
+        }
+    }
     let (a, cid) = (app.clone(), id.clone());
     let task = spawn(async move {
-        let res = camera(&a, &cid, |jpg| frames.send(Response::new(jpg)).is_ok()).await;
-        if let Err(error) = res {
-            let _ = a.emit("camera_error", serde_json::json!({ "id": cid, "error": error }));
+        // Retry dropped connections (e.g. "Connection reset by peer" when the P1S is busy with another viewer)
+        // with backoff 2, 4, 8, 16, 30 s, then give up and let the user retry by hand.
+        let mut attempt = 0;
+        loop {
+            let mut got = false;
+            let res = camera(&a, &cid, true, |jpg| { got = true; frames.send(Response::new(jpg)).is_ok() }).await;
+            let Err(error) = res else { return }; // Ok = the UI closed the feed
+            attempt = if got { 1 } else { attempt + 1 }; // a stream that worked earns a fresh set of retries
+            if error == "no camera" || attempt > CAM_RETRIES {
+                a.state::<Mon>().cam_failed.lock().unwrap().insert(cid.clone(), std::time::Instant::now());
+                let _ = a.emit("camera_error", serde_json::json!({ "id": cid, "error": error, "cooldown": CAM_COOLDOWN.as_secs() }));
+                return;
+            }
+            let wait = (1u64 << attempt).min(30);
+            let _ = a.emit("camera_retry", serde_json::json!({ "id": cid, "error": error, "attempt": attempt, "of": CAM_RETRIES, "wait": wait }));
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         }
     });
     if let Some(old) = app.state::<Mon>().cams.lock().unwrap().insert(id, task) {
@@ -406,12 +431,17 @@ pub fn run() {
         })
         .on_window_event(|w, e| {
             // Close-to-tray: the close button hides the window; Quit lives in the tray menu.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                let s = w.state::<Mon>().settings.lock().unwrap().clone();
-                if s.tray && s.close_to_tray {
-                    api.prevent_close();
-                    let _ = w.hide();
+            match e {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let s = w.state::<Mon>().settings.lock().unwrap().clone();
+                    if s.tray && s.close_to_tray {
+                        api.prevent_close();
+                        tray::hide(w.app_handle());
+                    }
                 }
+                // Covers minimize, the Dock icon, Cmd+Tab: keep the tray's Show/Hide label right.
+                tauri::WindowEvent::Focused(_) => tray::refresh(w.app_handle()),
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

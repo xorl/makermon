@@ -29,6 +29,9 @@
   let status = $state<Record<string, Status>>({});
   let thumbs = $state<Record<string, string>>({}); // id -> blob URL of last snapshot
   let cams = $state<Record<string, string>>({}); // id -> blob URL of live frame
+  let camNote = $state<Record<string, string>>({}); // id -> "reconnecting…" while the backend retries
+  let camFail = $state<Record<string, { error: string; until: number }>>({}); // id -> gave up; manual retry after `until`
+  let now = $state(Date.now());
   let form = $state<Form>(blankForm());
   let found = $state<Found[] | null>(null);
   let scanning = $state(false);
@@ -80,17 +83,24 @@
         if (d) { tab = 'dash'; open(d); }
       }),
       listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
-      listen<{ id: string; error: string }>('camera_error', (e) => {
-        msg = `camera: ${e.payload.error}`;
-        stopCam(e.payload.id);
+      listen<{ id: string; error: string; attempt: number; of: number; wait: number }>('camera_retry', (e) => {
+        const { id, error, attempt, of, wait } = e.payload;
+        camNote[id] = `${error}: reconnecting in ${wait}s (${attempt}/${of})`;
+      }),
+      listen<{ id: string; error: string; cooldown: number }>('camera_error', (e) => {
+        const { id, error, cooldown } = e.payload;
+        msg = `camera: ${error}`;
+        camFail[id] = { error, until: Date.now() + cooldown * 1000 };
+        stopCam(id);
       }),
     ];
     const first = setTimeout(refreshThumbs, 3000);
     const every = setInterval(refreshThumbs, THUMB_EVERY);
     const stopRain = startRain();
+    const tick = setInterval(() => { if (Object.keys(camFail).length) now = Date.now(); }, 1000); // retry countdown
     return () => {
       unlisten.forEach((p) => p.then((f) => f()));
-      clearTimeout(first); clearInterval(every); stopRain();
+      clearTimeout(first); clearInterval(every); clearInterval(tick); stopRain();
     };
   });
 
@@ -106,16 +116,22 @@
   async function refreshThumbs() {
     // One at a time, skipping offline machines and ones already showing live video (the P1S allows one camera client).
     for (const d of devices) {
-      if (!hasCamera(d) || !status[d.id]?.online || d.id in cams) continue;
+      if (!hasCamera(d) || !status[d.id]?.online || d.id in cams || (camFail[d.id]?.until ?? 0) > Date.now()) continue;
       try { swap(thumbs, d.id, blobUrl(await invoke<ArrayBuffer>('snapshot', { id: d.id }))); } catch { /* keep last thumb / fallback icon */ }
     }
   }
 
   function startCam(id: string) {
     const ch = new Channel<ArrayBuffer>();
-    ch.onmessage = (buf) => { if (id in cams) swap(cams, id, blobUrl(buf)); };
+    ch.onmessage = (buf) => {
+      if (!(id in cams)) return;
+      swap(cams, id, blobUrl(buf));
+      if (camNote[id]) delete camNote[id];
+    };
+    if ((camFail[id]?.until ?? 0) > Date.now()) return; // still cooling down: the retry button shows the countdown
     cams[id] = '';
-    invoke('camera_start', { id, frames: ch }).catch(fail);
+    delete camFail[id];
+    invoke('camera_start', { id, frames: ch }).catch((e) => { delete cams[id]; fail(e); });
   }
 
   function stopCam(id: string) {
@@ -123,6 +139,7 @@
     invoke('camera_stop', { id });
     if (cams[id]) { swap(thumbs, id, cams[id]); } // last live frame becomes the thumbnail
     delete cams[id];
+    delete camNote[id];
   }
 
   // ---------- drilldown / control ----------
@@ -332,7 +349,15 @@
         <div class="panel viewer">
           <div class="thumb">{@render screen(d, s, st)}</div>
           {#if hasCamera(d)}
-            <div><button onclick={() => (d.id in cams ? stopCam(d.id) : startCam(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
+            {@const failed = camFail[d.id]}
+            {@const wait = failed ? Math.ceil((failed.until - now) / 1000) : 0}
+            {#if camNote[d.id]}<p class="warn">camera: {camNote[d.id]}</p>{/if}
+            {#if failed}
+              <p class="err">camera gave up: {failed.error}</p>
+              <div><button disabled={wait > 0} onclick={() => startCam(d.id)}>{wait > 0 ? `[ retry in ${wait}s ]` : '[ retry camera ]'}</button></div>
+            {:else}
+              <div><button onclick={() => (d.id in cams ? stopCam(d.id) : startCam(d.id))}>{d.id in cams ? '[ stop feed ]' : '[ live feed ]'}</button></div>
+            {/if}
           {/if}
           {@render stats(d, s, st)}
         </div>

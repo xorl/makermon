@@ -288,32 +288,67 @@ fn moonraker_status(id: &str, name: &str, s: &Value) -> Status {
 
 /// Uses the first webcam configured in Fluidd/Moonraker.
 /// ponytail: ~1 fps snapshot polling; parse the MJPEG stream_url instead if you want smooth video.
-pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option<&str>, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+/// `live`: prefer Fluidd's MJPEG stream_url (full frame rate); otherwise the snapshot_url (one-off thumbnails).
+pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option<&str>, live: bool, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
     let base = url.trim_end_matches('/');
     let v = get_json(http, &format!("{base}/server/webcams/list"), api_key).await?;
-    let snap = v["result"]["webcams"]
+    let cam = v["result"]["webcams"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|w| w["enabled"].as_bool() != Some(false))
-        .find_map(|w| w["snapshot_url"].as_str().filter(|s| !s.is_empty()))
+        .find(|w| w["enabled"].as_bool() != Some(false))
         .ok_or("no webcam configured in Fluidd")?;
-    // Relative snapshot URLs are served by the web UI (port 80), not Moonraker's port.
+    let field = |k: &str| cam[k].as_str().filter(|s| !s.is_empty());
+    let src = if live { field("stream_url").or(field("snapshot_url")) } else { field("snapshot_url").or(field("stream_url")) };
+    let src = src.ok_or("webcam has no snapshot or stream URL")?;
+    // Relative URLs are served by the web UI (port 80), not Moonraker's port.
     let mut web = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
     let _ = web.set_port(None);
-    snapshot_loop(http, web.join(snap).map_err(|e| e.to_string())?, on_frame).await
+    http_camera(http, web.join(src).map_err(|e| e.to_string())?, on_frame).await
 }
 
-/// Poll an HTTP JPEG snapshot URL (Fluidd webcam, or any IP camera pointed at a CNC).
-pub async fn snapshot_loop(http: &reqwest::Client, snap: reqwest::Url, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+/// Any HTTP camera: an MJPEG stream (multipart/x-mixed-replace) is read at its full frame rate;
+/// a plain JPEG URL is polled back to back, at most every SNAPSHOT_EVERY.
+pub async fn http_camera(http: &reqwest::Client, url: reqwest::Url, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+    const STALL: Duration = Duration::from_secs(10);
+    const SNAPSHOT_EVERY: Duration = Duration::from_millis(100); // ponytail: ~10 fps cap for snapshot-only cameras
+    let timed_out = |_| "camera timed out".to_string();
     loop {
-        let res = http.get(snap.clone()).timeout(Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status());
-        let jpg = res.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
+        let mut r = timeout(STALL, http.get(url.clone()).send()).await.map_err(timed_out)?
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?;
+        let ct = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if ct.starts_with("multipart/") {
+            let mut buf = Vec::new();
+            loop {
+                let chunk = timeout(STALL, r.chunk()).await.map_err(timed_out)?.map_err(|e| e.to_string())?.ok_or("camera stream ended")?;
+                buf.extend_from_slice(&chunk);
+                while let Some(jpg) = take_jpeg(&mut buf) {
+                    if !on_frame(jpg) {
+                        return Ok(());
+                    }
+                }
+                if buf.len() > 8 << 20 {
+                    return Err("camera stream: no JPEG frames found".into());
+                }
+            }
+        }
+        let jpg = timeout(STALL, r.bytes()).await.map_err(timed_out)?.map_err(|e| e.to_string())?;
         if !on_frame(jpg.to_vec()) {
             return Ok(());
         }
-        sleep(Duration::from_secs(1)).await;
+        sleep(SNAPSHOT_EVERY).await;
     }
+}
+
+/// Cut the first complete JPEG (SOI FFD8 … EOI FFD9) out of an MJPEG byte stream, dropping the multipart headers before it.
+/// ponytail: marker scan, not the part's Content-Length; a JPEG with an embedded EXIF thumbnail would be cut short.
+fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let start = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    let end = start + 2 + buf[start + 2..].windows(2).position(|w| w == [0xFF, 0xD9])? + 2;
+    let jpg = buf[start..end].to_vec();
+    buf.drain(..end);
+    Some(jpg)
 }
 
 // ---------- GRBL 1.1 CNC over TCP (FluidNC / grblHAL / ESP3D telnet bridges) or UDP ----------
@@ -627,6 +662,16 @@ mod tests {
         let s = timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
         task.abort();
         assert_eq!((s.online, s.state.as_str(), s.pos.as_deref(), s.spindle), (true, "printing", Some("X1.000 Y2.000 Z3.000"), Some(10000.0)));
+    }
+
+    #[test]
+    fn mjpeg_frames() {
+        let mut buf = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n\xFF\xD8ab\xFF\xD9\r\n--frame\r\n\r\n\xFF\xD8c".to_vec();
+        assert_eq!(take_jpeg(&mut buf).as_deref(), Some(&b"\xFF\xD8ab\xFF\xD9"[..]));
+        assert_eq!(take_jpeg(&mut buf), None); // second frame incomplete: wait for more bytes
+        buf.extend_from_slice(b"\xFF\xD9");
+        assert_eq!(take_jpeg(&mut buf).as_deref(), Some(&b"\xFF\xD8c\xFF\xD9"[..]));
+        assert!(buf.is_empty());
     }
 
     #[test]

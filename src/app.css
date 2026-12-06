@@ -1,6 +1,11 @@
 /* Themes are plain CSS variables. Palettes follow the published schemes they're named after.
    Add one: copy a block, change the values, add it to THEMES in +page.svelte. */
-:root, [data-theme='matrix'] {
+/* Default. Vesper by Rauno Freiberg (MIT, github.com/raunofreiberg/vesper): mono greys, mint #99FFE4, orange #FFC799. */
+:root, [data-theme='vesper'] {
+  --bg: #101010; --panel: #161616; --line: #282828; --fg: #ffffff; --dim: #a0a0a0;
+  --accent: #99ffe4; --ok: #99ffe4; --warn: #ffc799; --err: #ff8080; --glow: none; --rain: 0;
+}
+[data-theme='matrix'] {
   --bg: #020a04; --panel: #061409; --line: #0f3d1a; --fg: #b8ffc4; --dim: #3fa65a;
   --accent: #00ff41; --ok: #00ff41; --warn: #d4ff00; --err: #ff3b3b;
   --glow: 0 0 6px rgb(0 255 65 / .55); --rain: 1;

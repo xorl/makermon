@@ -78,6 +78,8 @@ struct Settings {
     notify: bool,
     /// Also post job alerts to the Discord webhook (when one is stored). Only applies while `notify` is on.
     discord: bool,
+    /// Which alerts go to Discord (desktop notifications ignore this).
+    discord_events: DiscordEvents,
     /// Menu-bar/tray icon.
     tray: bool,
     /// macOS: drop the Dock icon while the tray is on.
@@ -101,7 +103,72 @@ struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
+        Self { notify: true, discord: true, discord_events: DiscordEvents::default(), tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
+    }
+}
+
+/// The kinds of alert, each switchable for Discord.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ev {
+    Finished,
+    Progress,
+    Failed,
+    Cancelled,
+    Paused,
+    Alarm,
+    Stuck,
+    BedCool,
+    Maintenance,
+    Plug,
+}
+impl Ev {
+    /// The event behind a `printers::transition` verb.
+    fn from_verb(verb: &str) -> Option<Ev> {
+        Some(match verb {
+            "finished" => Ev::Finished,
+            "failed" => Ev::Failed,
+            "was cancelled" => Ev::Cancelled,
+            "paused" => Ev::Paused,
+            "raised an alarm" => Ev::Alarm,
+            _ => return None,
+        })
+    }
+}
+
+/// Per-event Discord switches. All on by default, so a settings.json from before this existed posts everything as it did.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct DiscordEvents {
+    finished: bool,
+    progress: bool,
+    failed: bool,
+    cancelled: bool,
+    paused: bool,
+    alarm: bool,
+    stuck: bool,
+    bed_cool: bool,
+    maintenance: bool,
+    plug: bool,
+}
+impl Default for DiscordEvents {
+    fn default() -> Self {
+        Self { finished: true, progress: true, failed: true, cancelled: true, paused: true, alarm: true, stuck: true, bed_cool: true, maintenance: true, plug: true }
+    }
+}
+impl DiscordEvents {
+    fn on(&self, ev: Ev) -> bool {
+        match ev {
+            Ev::Finished => self.finished,
+            Ev::Progress => self.progress,
+            Ev::Failed => self.failed,
+            Ev::Cancelled => self.cancelled,
+            Ev::Paused => self.paused,
+            Ev::Alarm => self.alarm,
+            Ev::Stuck => self.stuck,
+            Ev::BedCool => self.bed_cool,
+            Ev::Maintenance => self.maintenance,
+            Ev::Plug => self.plug,
+        }
     }
 }
 
@@ -236,19 +303,19 @@ fn on_status(app: &AppHandle, new: Status) {
         return;
     }
     match walk {
-        Some(shop::Alert::BedCool(t)) => notify(app, format!("{}: bed cooled to {t:.0}°", new.name), "Ready to remove the part".into()),
+        Some(shop::Alert::BedCool(t)) => notify(app, Ev::BedCool, format!("{}: bed cooled to {t:.0}°", new.name), "Ready to remove the part".into()),
         Some(shop::Alert::Stalled(m)) => {
             let what = new.file.clone().unwrap_or_default();
-            alert(app, format!("{} may be stuck", new.name), format!("No progress for {m} min · {what}"), Some(new.id.clone()));
+            alert(app, Ev::Stuck, format!("{} may be stuck", new.name), format!("No progress for {m} min · {what}"), Some(new.id.clone()));
         }
         None => {}
     }
     if let Some(m) = printers::milestone(&prev, &new, &marks) {
         let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
-        notify(app, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
+        notify(app, Ev::Progress, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
     } else if let Some(verb) = printers::transition(&prev.state, &new.state) {
-        if verb != "finished" || marks.contains(&100) {
-            alert(app, format!("{} {verb}", new.name), new.file.unwrap_or_default(), Some(new.id.clone())); // with a camera photo on Discord
+        if let Some(ev) = Ev::from_verb(verb).filter(|&e| e != Ev::Finished || marks.contains(&100)) {
+            alert(app, ev, format!("{} {verb}", new.name), new.file.unwrap_or_default(), Some(new.id.clone())); // with a camera photo on Discord
         }
     }
 }
@@ -276,7 +343,7 @@ fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
         }
     }
     for task in due {
-        notify(app, format!("{}: maintenance due", new.name), task);
+        notify(app, Ev::Maintenance, format!("{}: maintenance due", new.name), task);
     }
     for p in plugs {
         let (a, id, name) = (app.clone(), new.id.clone(), new.name.clone());
@@ -287,7 +354,7 @@ fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
                 return; // e.g. the next job started during the dust collector's run-on
             }
             if let Err(e) = fire(&a.state::<Mon>().http, &p).await {
-                notify(&a, format!("{name}: smart plug failed"), e); // an interlock that didn't switch must be loud
+                notify(&a, Ev::Plug, format!("{name}: smart plug failed"), e); // an interlock that didn't switch must be loud
             }
         });
     }
@@ -298,16 +365,21 @@ async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
     http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
 }
 
-fn notify(app: &AppHandle, title: String, body: String) {
-    alert(app, title, body, None);
+fn notify(app: &AppHandle, ev: Ev, title: String, body: String) {
+    alert(app, ev, title, body, None);
 }
 
-/// Desktop notification, plus Discord when enabled. `photo`: device whose camera frame goes with the Discord post.
-fn alert(app: &AppHandle, title: String, body: String, photo: Option<String>) {
+/// Desktop notification, plus Discord when it's on and `ev` is ticked for it. `photo`: device whose camera frame goes with the Discord post.
+fn alert(app: &AppHandle, ev: Ev, title: String, body: String, photo: Option<String>) {
     if let Err(e) = app.notification().builder().title(&title).body(&body).show() {
         eprintln!("notification: {e}");
     }
-    if !app.state::<Mon>().settings.lock().unwrap().discord {
+    let to_discord = {
+        let mon = app.state::<Mon>();
+        let s = mon.settings.lock().unwrap();
+        s.discord && s.discord_events.on(ev)
+    };
+    if !to_discord {
         return;
     }
     if let Some(hook) = get_secret(DISCORD) {
@@ -802,5 +874,17 @@ mod tests {
         assert!(super::newer("v1.0.0", "0.10.0"));
         assert!(!super::newer("v0.1.0", "0.1.0"));
         assert!(!super::newer("v0.1.0-beta", "0.1.0"));
+    }
+
+    #[test]
+    fn discord_events() {
+        use super::{DiscordEvents, Ev};
+        for v in ["finished", "failed", "was cancelled", "paused", "raised an alarm"] {
+            assert!(Ev::from_verb(v).is_some(), "{v}"); // every printers::transition verb maps to a switch
+        }
+        let old: DiscordEvents = serde_json::from_str("{}").unwrap(); // settings.json written before the switches existed
+        assert!(old.on(Ev::Finished) && old.on(Ev::Plug));
+        let some: DiscordEvents = serde_json::from_str(r#"{"paused":false}"#).unwrap();
+        assert!(!some.on(Ev::Paused) && some.on(Ev::Failed));
     }
 }

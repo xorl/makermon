@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 400" width="1360" height="400">
+  <title>MakerMon</title>
+  <!-- Horizontal logo, transparent background, for dark backgrounds. The text uses the system monospace font (like the app). -->
+  <defs><linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c1c1c"/><stop offset="1" stop-color="#101010"/></linearGradient></defs>
+  <g transform="translate(20 20) scale(0.3515625)">
+    <rect x="48" y="48" width="928" height="928" rx="216" fill="url(#tile)"/>
+    <rect x="50" y="50" width="924" height="924" rx="214" fill="none" stroke="#282828" stroke-width="4"/>
+    <g fill="none" stroke="#EDEDED" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M300 640 V300 L512 512 L724 300 V640" stroke-width="92"/>
+    <path d="M452 520 H572 L512 616 Z" fill="#EDEDED" stroke-width="20"/>
+    <path d="M220 748 H420 L456 708 L500 804 L548 668 L584 748 H804" stroke-width="44"/>
+    </g>
+  </g>
+  <text x="420" y="250" fill="#EDEDED" font-family="ui-monospace, 'SF Mono', 'Cascadia Mono', Consolas, Menlo, 'DejaVu Sans Mono', monospace" font-weight="700" font-size="150" letter-spacing="14">MAKERMON<tspan dx="12" font-size="104" dy="-6">█</tspan></text>
+</svg>

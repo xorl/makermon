@@ -18,13 +18,13 @@
   type Form = { kind: Kind; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
-    ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
+    ['vesper', 'Vesper'], ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
     ['gruvbox', 'Gruvbox'], ['catppuccin', 'Catppuccin Mocha'], ['tokyonight', 'Tokyo Night'], ['solarized', 'Solarized Dark'],
   ];
   const THUMB_EVERY = 20_000; // ms between dashboard thumbnail grabs
 
   let tab = $state<'dash' | 'config'>('dash');
-  let theme = $state(document.documentElement.dataset.theme || 'matrix');
+  let theme = $state(document.documentElement.dataset.theme || 'vesper');
   let scanlines = $state(localStorage.getItem('scanlines') === '1'); // CRT lines over camera images; off = clean picture
   let devices = $state<Device[]>([]);
   let status = $state<Record<string, Status>>({});
@@ -43,8 +43,9 @@
   let discordSet = $state(false);
   let discordUrl = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
-  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
+  type DiscordEvents = { finished: boolean; progress: boolean; failed: boolean; cancelled: boolean; paused: boolean; alarm: boolean; stuck: boolean; bed_cool: boolean; maintenance: boolean; plug: boolean };
+  type Settings = { notify: boolean; discord: boolean; discord_events: DiscordEvents; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, discord: true, discord_events: { finished: true, progress: true, failed: true, cancelled: true, paused: true, alarm: true, stuck: true, bed_cool: true, maintenance: true, plug: true }, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -352,6 +353,19 @@
     } catch (e) { fail(e); }
   }
   const setMilestones = (milestones: number[]) => saveSettings({ milestones });
+  // Discord switches: [key, label, posts a photo, why it can't fire right now].
+  const discordEvents = $derived<[keyof DiscordEvents, string, boolean, string | null][]>([
+    ['finished', 'job finished', true, cfg.milestones.includes(100) ? null : 'finish alert is off in notifications'],
+    ['progress', 'progress marks', false, cfg.milestones.some((m) => m < 100) ? null : 'no marks set in notifications'],
+    ['failed', 'job failed', true, null],
+    ['cancelled', 'job cancelled', true, null],
+    ['paused', 'job paused', true, null],
+    ['alarm', 'CNC alarm', true, null],
+    ['stuck', 'job stuck', true, cfg.stall_min ? null : 'off in walk-away alerts'],
+    ['bed_cool', 'bed cooled', false, cfg.bed_cool ? null : 'off in walk-away alerts'],
+    ['maintenance', 'maintenance due', false, null],
+    ['plug', 'smart plug failed', false, null],
+  ]);
   function setMode(m: typeof alertMode) {
     alertMode = m;
     if (m === 'off') saveSettings({ notify: false });
@@ -821,12 +835,27 @@
             min <span class="dim">(clog, frozen host; progress, layer and CNC position all count as movement)</span>
           </label>
         </div>
-        <h3>discord (optional)</h3>
-        <p class="dim">also post the same alerts to a Discord channel, with a camera photo on finish / fail / stuck alerts. The webhook URL is kept in the system keychain.</p>
+        <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button> <span class="dim">(desktop, and discord when it's on)</span></div>
+      </section>
+
+      <section class="panel">
+        <h2>// discord</h2>
+        <p class="dim">optional: post alerts to a Discord channel too. The webhook URL is kept in the system keychain.</p>
         {#if discordSet}
           <div class="row">
             <label><input type="checkbox" checked={cfg.discord} disabled={!cfg.notify} onchange={() => saveSettings({ discord: !cfg.discord })} /> post alerts to discord {#if !cfg.notify}<span class="dim">(notifications disabled)</span>{/if}</label>
             <button class="danger" onclick={() => saveDiscord(null)}>[ rm webhook ]</button>
+          </div>
+          <h3>send to discord</h3>
+          <p class="dim">"+ photo" alerts carry a camera photo when the camera answers within 10 s. Desktop alerts aren't affected by these.</p>
+          <div class="events">
+            {#each discordEvents as [key, label, photo, note] (key)}
+              <label>
+                <input type="checkbox" checked={cfg.discord_events[key]} disabled={!cfg.notify || !cfg.discord} onchange={() => saveSettings({ discord_events: { ...cfg.discord_events, [key]: !cfg.discord_events[key] } })} />
+                {label}{#if photo} <span class="dim">+ photo</span>{/if}
+                {#if note}<span class="dim">({note})</span>{/if}
+              </label>
+            {/each}
           </div>
         {:else}
           <form class="row" onsubmit={(e) => { e.preventDefault(); saveDiscord(discordUrl.trim()); }}>
@@ -834,7 +863,6 @@
             <button type="submit" disabled={!discordUrl.trim()}>[ save ]</button>
           </form>
         {/if}
-        <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button></div>
       </section>
 
       <section class="panel">
@@ -953,6 +981,7 @@
   h2 { margin: 0 0 .5rem; font-size: 1rem; color: var(--fg); letter-spacing: .04em; }
   h3 { margin: .8rem 0 0; font-size: .85rem; color: var(--accent); }
   .checks { display: grid; gap: .4rem; }
+  .events { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .4rem .8rem; }
   .marks { justify-content: flex-start; flex-wrap: wrap; border: 0; }
   .marks input[type='number'] { width: 5rem; }
   dl { display: grid; grid-template-columns: 3.5rem 1fr; gap: .15rem .5rem; margin: 0; font-size: .9rem; }

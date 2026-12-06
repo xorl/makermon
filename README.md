@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/png/makermon-wordmark.png">
+    <img src="branding/png/makermon-wordmark-light.png" alt="MakerMon" width="480">
+  </picture>
+</p>
+
 # MakerMon
 
 Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, and network-connected GRBL 1.1 CNC machines. It sends desktop notifications and, if you set it up, Discord messages when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
@@ -27,7 +34,7 @@ Desktop alerts use the OS notification centre: Notification Center on macOS, toa
 - **Bed cooled:** after a job, "bed cooled to 34°, ready to remove the part" once the bed drops below 35 °C. Only jobs that heated the bed past that (+5 °C) count, so cold-plate prints and CNC jobs never alert.
 - **Stuck job:** a running job that shows no progress for 30 min. Progress %, layer and (GRBL) position all count as movement, so a long Bambu print with slow whole-% steps doesn't false-alarm while layers advance.
 
-Discord is an optional extra on top: once a webhook is saved, tick **post alerts to discord** to send the same alerts there too. Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it.
+Discord is an optional extra on top, in its own **discord** box under Config: once a webhook is saved, tick **post alerts to discord**, then pick which alerts go there (job finished, progress marks, failed, cancelled, paused, CNC alarm, stuck, bed cooled, maintenance due, smart plug failed). All are on by default. These switches only affect Discord, not desktop alerts. Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it.
 
 On macOS MakerMon opts out of App Nap, so a hidden window doesn't slow its checks down. The Mac can still sleep normally; nothing runs while it's asleep.
 

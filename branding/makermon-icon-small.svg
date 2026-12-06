@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>MakerMon</title>
+  <!-- Small-size MakerMon icon (16-64 px, favicon): full-bleed tile, heavier strokes. -->
+  <rect width="1024" height="1024" rx="200" fill="#101010"/>
+  <g fill="none" stroke="#EDEDED" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M264 620 V256 L512 504 L760 256 V620" stroke-width="128"/>
+    <path d="M436 512 H588 L512 632 Z" fill="#EDEDED" stroke-width="28"/>
+    <path d="M150 790 H410 L456 730 L508 860 L562 690 L604 790 H874" stroke-width="80"/>
+  </g>
+</svg>

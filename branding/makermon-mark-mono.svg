@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="160 220 704 640" width="704" height="640">
+  <title>MakerMon</title>
+  <!-- Single-colour MakerMon mark, no tile. Uses currentColor: set `color` (CSS) or replace it with any fill. -->
+  <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M300 640 V300 L512 512 L724 300 V640" stroke-width="92"/>
+    <path d="M452 520 H572 L512 616 Z" fill="currentColor" stroke-width="20"/>
+    <path d="M220 748 H420 L456 708 L500 804 L548 668 L584 748 H804" stroke-width="44"/>
+  </g>
+</svg>

@@ -81,6 +81,30 @@ jobs:
       - if: steps.node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
+      # Optional: sign the macOS app with your own (self-signed) certificate so it keeps one identity across releases:
+      # Keychain "Always Allow" and the Local Network permission then survive updates. It does NOT skip Gatekeeper's
+      # "Open Anyway" (that needs a paid Apple Developer ID + notarization). Without the secrets: ad-hoc signing.
+      # Secrets: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD, optional APPLE_SIGNING_IDENTITY.
+      - name: Signing certificate
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          [ -n "$CERT" ] || { echo "no APPLE_CERTIFICATE secret: ad-hoc signing"; exit 0; }
+          kc="$RUNNER_TEMP/sign.keychain-db"; kp=$(openssl rand -hex 16); p12="$RUNNER_TEMP/cert.p12"
+          echo "$CERT" | base64 --decode > "$p12"
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          security import "$p12" -k "$kc" -P "$CERT_PW" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm "$p12"
+          echo "APPLE_SIGNING_IDENTITY=${IDENTITY:-segv.net Maker Builder}" >> "$GITHUB_ENV"
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

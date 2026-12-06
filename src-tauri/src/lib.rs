@@ -91,19 +91,58 @@ const DISCORD: &str = "discord_webhook";
 fn device_key(id: &str) -> String {
     format!("device:{id}")
 }
+// All secrets live in ONE credential-store item ("makermon"/"secrets", a JSON map), read once at launch and
+// cached: one macOS Keychain prompt per app build instead of one per secret per read.
+// ponytail: Windows caps one credential at 2560 bytes, about 15 Discord-webhook-sized secrets; split the map if that's ever hit.
+// None = the store couldn't be read (e.g. access denied): writes are refused so a partial map never overwrites it.
+static SECRETS: std::sync::LazyLock<Mutex<Option<HashMap<String, String>>>> = std::sync::LazyLock::new(|| Mutex::new(None));
+
+fn vault() -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("makermon", "secrets")
+}
+
+/// `legacy`: keys stored one-item-each by older versions; moved into the single item on first launch.
+fn load_secrets(legacy: &[String]) {
+    let map = match vault().and_then(|e| e.get_password()) {
+        Ok(json) => serde_json::from_str(&json).map_err(|e| eprintln!("credential store: unreadable secrets: {e}")).ok(),
+        Err(keyring::Error::NoEntry) => {
+            let old: HashMap<String, String> = legacy.iter()
+                .filter_map(|k| Some((k.clone(), keyring::Entry::new("makermon", k).ok()?.get_password().ok()?)))
+                .collect();
+            if !old.is_empty() {
+                match write_secrets(&old) {
+                    Ok(()) => old.keys().for_each(|k| { let _ = keyring::Entry::new("makermon", k).and_then(|e| e.delete_credential()); }),
+                    Err(e) => eprintln!("{e}"), // old items stay; migration retries next launch
+                }
+            }
+            Some(old)
+        }
+        Err(e) => {
+            eprintln!("credential store: {e}");
+            None
+        }
+    };
+    *SECRETS.lock().unwrap() = map;
+}
+fn write_secrets(map: &HashMap<String, String>) -> Result<(), String> {
+    vault().and_then(|e| e.set_password(&serde_json::to_string(map).unwrap())).map_err(|e| format!("credential store: {e}"))
+}
 fn get_secret(key: &str) -> Option<String> {
-    keyring::Entry::new("makermon", key).ok()?.get_password().ok()
+    SECRETS.lock().unwrap().as_ref()?.get(key).cloned()
 }
 fn set_secret(key: &str, val: Option<&str>) -> Result<(), String> {
-    let e = keyring::Entry::new("makermon", key).map_err(|e| e.to_string())?;
+    let mut guard = SECRETS.lock().unwrap();
+    let map = guard.as_mut().ok_or("credential store couldn't be read at launch (access denied?): restart MakerMon and allow access")?;
+    let mut next = map.clone();
     match val.filter(|v| !v.is_empty()) {
-        Some(v) => e.set_password(v),
-        None => match e.delete_credential() {
-            Err(keyring::Error::NoEntry) => Ok(()),
-            r => r,
-        },
+        Some(v) => next.insert(key.to_string(), v.to_string()),
+        None => next.remove(key),
+    };
+    if next != *map {
+        write_secrets(&next)?;
+        *map = next;
     }
-    .map_err(|e| format!("credential store: {e}"))
+    Ok(())
 }
 
 // ---------- persistence ----------
@@ -422,6 +461,8 @@ pub fn run() {
             }
             let cache = h.path().app_cache_dir()?.join("bambu_codes.json");
             spawn(codes::load_bambu(h.state::<Mon>().http.clone(), cache));
+            let legacy: Vec<String> = std::iter::once(DISCORD.to_string()).chain(devices.iter().map(|d| device_key(d.id()))).collect();
+            load_secrets(&legacy); // before any monitor starts: the one Keychain read
             for d in &devices {
                 start(&h, d.clone());
             }

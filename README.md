@@ -44,20 +44,30 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
   - Klipper: speed %, firmware restart.
   - GRBL: feed/spindle overrides, soft reset.
 - **Console:** send one G-code line at a time.
+- **Camera:** the control page shows the full-frame-rate feed: the P1S's own stream, Fluidd's MJPEG `stream_url`, or a GRBL camera URL (MJPEG streams run at full rate; plain JPEG URLs are polled at up to 10 fps). A dropped feed retries after 2, 4, 8, 16 and 30 s, then stops and offers **retry camera** after a 15 s cooldown, so a busy camera isn't hammered. The P1S allows only one camera viewer at a time, so Bambu Studio or Handy watching it causes `Connection reset by peer`.
 
 Safety rule (in `printers::check`): jog, home, unlock and console G-code are refused while a job is running. On GRBL, extra lines would also break gSender's stream. Pause, resume, stop and overrides always work. Commands are refused while a device is offline, so nothing queues up to run later.
 
 Bambu: recent firmware only accepts LAN control commands with LAN Only and Developer Mode turned on.
 
-## macOS: stop Keychain prompting on every dev build
+## macOS signing (fewer Keychain prompts)
 
-Each `cargo`/`tauri dev` build gets a new ad-hoc signature, so Keychain treats it as a new app. `src-tauri/.cargo/config.toml` runs every build through `scripts/dev-sign.sh`, which re-signs it with a stable identity. One-time setup:
+Builds are signed with the self-signed certificate **segv.net Maker Builder** in the login keychain. It's general-purpose, valid until 2036, and can sign any app. A stable signature means Keychain's **Always Allow** and the Local Network permission survive rebuilds.
 
-1. Open Keychain Access → Keychain Access menu → Certificate Assistant → Create a Certificate…
-2. Name: `MakerMon Dev`, Identity Type: Self Signed Root, Certificate Type: **Code Signing** → Create.
-3. Run the app and choose **Always Allow** on the next prompts (one per stored secret). Rebuilds won't ask again.
+- `npm run tauri dev`: re-signed automatically by `src-tauri/scripts/dev-sign.sh` (the cargo runner).
+- Local release build: `npm run build:mac` (Apple Silicon `.app` + `.dmg`, signed).
+- Plain `npm run tauri build` falls back to ad-hoc signing (`signingIdentity: "-"` in `tauri.conf.json`), so Keychain asks again after each rebuild.
+- Another certificate: set `MAKERMON_SIGN_IDENTITY`.
 
-To use a different identity, set `MAKERMON_SIGN_IDENTITY`. Release builds should be signed with your real Developer ID (`bundle.macOS.signingIdentity` in `tauri.conf.json`).
+macOS lists the certificate as "not trusted". That's expected for a self-signed certificate and doesn't stop code signing. It doesn't get past Gatekeeper for other people either: that needs a paid Apple Developer ID and notarization.
+
+**GitHub releases with the same certificate (optional):**
+
+1. In Keychain Access → login → My Certificates, right-click **segv.net Maker Builder** → Export → `.p12`, with a password.
+2. Run `base64 -i cert.p12 | pbcopy`, then delete the `.p12` file.
+3. In repo Settings → Secrets → Actions, add `APPLE_CERTIFICATE` (paste) and `APPLE_CERTIFICATE_PASSWORD`.
+
+The release workflow then signs the macOS build with it. Without the secrets it signs ad-hoc.
 
 ## Error messages
 
@@ -72,7 +82,7 @@ Pick one under Config → Appearance: Matrix (default), Amber CRT, Dracula, Nord
 ## Where things are stored
 
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
-- Secrets (Bambu access codes, Moonraker API keys, the Discord webhook URL) are kept in the OS credential store: macOS Keychain or Windows Credential Manager, under the service name `makermon`.
+- Secrets (Bambu access codes, Moonraker API keys, the Discord webhook URL) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
 
 ## Releases (GitHub Actions)
 

@@ -716,19 +716,7 @@ fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 async fn discover(app: AppHandle) -> Result<Vec<discover::Found>, String> {
     let http = app.state::<Mon>().http.clone();
-    // CNC controllers already being watched are left out of the telnet probe: FluidNC limits telnet clients and
-    // many ESP3D bridges allow one, so a second connection could take the slot gSender or MakerMon is using.
-    let hosts: Vec<String> = app.state::<Mon>().devices.lock().unwrap().iter().filter_map(|d| match d {
-        Device::Grbl { host, port, .. } => Some(format!("{host}:{port}")),
-        _ => None,
-    }).collect();
-    let mut known = std::collections::HashSet::new();
-    for h in hosts {
-        if let Ok(Ok(addrs)) = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::net::lookup_host(h)).await {
-            known.extend(addrs.map(|a| a.ip())); // fluidnc.local → its IP, to match the scan's addresses
-        }
-    }
-    discover::discover(&http, &known).await
+    discover::discover(&http).await
 }
 
 /// Feed camera frames to `on_frame` until it returns false. One code path for live view and thumbnails.

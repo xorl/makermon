@@ -16,7 +16,7 @@
     remaining_min?: number; layer?: string; nozzle?: number; bed?: number; error?: string;
     pos?: string; feed?: number; spindle?: number;
   };
-  type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string; port?: number };
+  type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
   type Form = { kind: Kind | 'fluidnc'; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
@@ -395,8 +395,7 @@
   // ---------- devices ----------
 
   function blankForm(f?: Found): Form {
-    const kind = f?.kind === 'grbl' && f.model === 'FluidNC' ? 'fluidnc' : (f?.kind ?? 'bambu');
-    return { kind, name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: f?.port ?? 23, udp: false, camera_url: '' };
+    return { kind: f?.kind ?? 'bambu', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
   }
 
   // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
@@ -490,7 +489,7 @@
   const eta = (m: number) => `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`;
   const where = (d: Device) => (d.kind === 'moonraker' ? d.url : d.kind === 'grbl' ? `${d.host}:${d.port}${d.udp ? '/udp' : ''}` : d.host);
   const kindLabel = { bambu: 'BAMBU', moonraker: 'KLIPPER', grbl: 'GRBL' } as const;
-  const kindOf = (d: { kind: Kind; fluidnc?: boolean; model?: string }) => (d.kind === 'grbl' && (d.fluidnc || d.model === 'FluidNC') ? 'FLUIDNC' : kindLabel[d.kind]);
+  const kindOf = (d: { kind: Kind; fluidnc?: boolean }) => (d.kind === 'grbl' && d.fluidnc ? 'FLUIDNC' : kindLabel[d.kind]);
   const stateOf = (s?: Status) => (!s ? 'connecting' : !s.online ? (s.state ? 'offline' : 'connecting') : s.state || 'connecting');
   // A CNC job reuses the printer states; just say "running" instead of "printing".
   const label = (d: Device, st: string) => (d.kind === 'grbl' && st === 'printing' ? 'running' : st);
@@ -998,14 +997,14 @@
         {#if found}
           {#each found as f}
             <div class="row">
-              <span><span class="tag">{kindOf(f)}</span> {f.name} <span class="dim">{f.kind === 'bambu' ? `${f.model ?? ''} ${f.host}` : f.kind === 'grbl' ? `${f.host}:${f.port}` : f.url}</span></span>
+              <span><span class="tag">{kindOf(f)}</span> {f.name} <span class="dim">{f.kind === 'bambu' ? `${f.model ?? ''} ${f.host}` : f.url}</span></span>
               {#if isKnown(f)}<span class="dim">added ✓</span>{:else}<button onclick={() => openAdd(f)}>[ + add ]</button>{/if}
             </div>
           {:else}
-            <p class="dim">nothing found. Bambu printers need LAN mode on; CNC controllers are found by their telnet port (23), others must be added by hand.</p>
+            <p class="dim">nothing found. Bambu printers need LAN mode on; FluidNC / GRBL machines are added by hand.</p>
           {/each}
         {:else}
-          <p class="dim">Bambu over SSDP (~8 s) + Klipper and GRBL / FluidNC on the local /24.</p>
+          <p class="dim">Bambu over SSDP (~8 s) + Klipper on the local /24. FluidNC / GRBL machines are never probed (it could interrupt a running job): add them by hand.</p>
         {/if}
       </section>
 

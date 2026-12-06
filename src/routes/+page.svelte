@@ -61,6 +61,16 @@
   let gline = $state('');
   let log = $state<{ text: string; ok: boolean }[]>([]);
   const sel = $derived(devices.find((d) => d.id === selected));
+  // Workshop extras per device (shop.rs): run hours + maintenance, macros, smart-plug rules.
+  type Plug = { event: 'start' | 'end' | 'alarm'; kind: 'shelly' | 'shelly1' | 'tasmota' | 'url'; host: string; on: boolean; delay: number };
+  type Shop = { hours: number; tasks: { name: string; every: number; last: number }[]; macros: { name: string; gcode: string }[]; plugs: Plug[] };
+  let shops = $state<Record<string, Shop>>({});
+  let newTask = $state({ name: '', every: 50 });
+  let newMacro = $state({ name: '', gcode: '' });
+  let newPlug = $state<Plug>({ event: 'start', kind: 'shelly', host: '', on: true, delay: 0 });
+  const EVENTS = { start: 'job starts', end: 'job ends (any reason)', alarm: 'job fails / alarm' } as const;
+  const PLUGS = { shelly: 'Shelly (Gen2+/Plus/Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
+  let gridLive = $state(false);
   const PRESETS: [string, number, number][] = [['PLA', 210, 60], ['PETG', 240, 80], ['ABS', 255, 100], ['off', 0, 0]];
 
   const fail = (e: unknown) => (msg = String(e));
@@ -75,6 +85,7 @@
   onMount(() => {
     invoke<Device[]>('list_devices').then((d) => (devices = d));
     invoke<Status[]>('statuses').then((s) => s.forEach((x) => (status[x.id] = x)));
+    loadShops();
     invoke<boolean>('discord_configured').then((v) => (discordSet = v));
     invoke<Settings>('get_settings').then((s) => {
       cfg = s;
@@ -117,6 +128,7 @@
   }
 
   async function refreshThumbs() {
+    loadShops(); // keeps run hours / "maintenance due" current on the dashboard
     // One at a time, skipping offline machines and ones already showing live video (the P1S allows one camera client).
     for (const d of devices) {
       if (!hasCamera(d) || !status[d.id]?.online || d.id in cams || (camFail[d.id]?.until ?? 0) > Date.now()) continue;
@@ -168,6 +180,15 @@
     c.toBlob((b) => b && swap(thumbs, id, URL.createObjectURL(b)), 'image/jpeg', 0.8);
   }
 
+  /** Dashboard "live grid": every camera streams at once. The P1S allows one viewer, so Bambu Studio/Handy will lose it. */
+  function toggleGrid() {
+    gridLive = !gridLive;
+    for (const d of devices) {
+      if (!gridLive) stopCam(d.id);
+      else if (hasCamera(d) && status[d.id]?.online && !(d.id in cams)) (d.kind === 'moonraker' ? startRtc : startCam)(d.id);
+    }
+  }
+
   function startCam(id: string) {
     const ch = new Channel<ArrayBuffer>();
     ch.onmessage = (buf) => {
@@ -195,19 +216,47 @@
   function open(d: Device) {
     selected = d.id; log = []; confirming = null;
     feed = d.kind === 'grbl' ? 1000 : 3000;
-    if (hasCamera(d)) (d.kind === 'moonraker' ? startRtc : startCam)(d.id);
+    loadShops();
+    if (hasCamera(d) && !(d.id in cams)) (d.kind === 'moonraker' ? startRtc : startCam)(d.id);
   }
   function close() {
-    if (selected) stopCam(selected);
+    if (selected && !gridLive) stopCam(selected);
     selected = null;
   }
   async function ctl(action: { action: string; [k: string]: unknown }, text: string) {
     try {
       await invoke('control', { id: selected, action });
       log = [{ text: `> ${text}`, ok: true }, ...log].slice(0, 40);
+      return true;
     } catch (e) {
       log = [{ text: `! ${text}: ${e}`, ok: false }, ...log].slice(0, 40);
+      return false;
     }
+  }
+  /** One line at a time through the normal safety checks; stops at the first refused line. */
+  async function runMacro(m: { name: string; gcode: string }) {
+    for (const line of m.gcode.split('\n').map((l) => l.trim()).filter(Boolean)) {
+      if (!(await ctl({ action: 'gcode', line }, `${m.name}: ${line}`))) break;
+    }
+  }
+
+  // ---------- workshop extras ----------
+
+  const loadShops = () => invoke<Record<string, Shop>>('get_shop').then((s) => (shops = s)).catch(fail);
+  const shopOf = (id: string): Shop => shops[id] ?? { hours: 0, tasks: [], macros: [], plugs: [] };
+  const dueTasks = (id: string) => shopOf(id).tasks.filter((t) => shopOf(id).hours - t.last >= t.every);
+  async function saveShop(id: string, patch: Partial<Shop>, setHours = false) {
+    const next = { ...shopOf(id), ...patch };
+    try {
+      await invoke('set_shop', { id, shop: next, setHours });
+      shops[id] = next;
+      return true;
+    } catch (e) { fail(e); return false; }
+  }
+  const hrs = (h: number) => `${(Math.round(h * 10) / 10).toFixed(1)} h`;
+  const plugText = (p: Plug) => `when ${EVENTS[p.event]} → ${p.kind === 'url' ? p.host : `${PLUGS[p.kind]} ${p.host} ${p.on ? 'ON' : 'OFF'}`}${p.delay ? ` after ${p.delay}s` : ''}`;
+  async function testPlug(p: Plug) {
+    try { await invoke('test_plug', { plug: p }); msg = `plug ${p.host}: switched ${p.on ? 'on' : 'off'}`; } catch (e) { fail(e); }
   }
   const jog = (axis: string, sign: number) => ctl({ action: 'jog', axis, dist: sign * step, feed }, `jog ${axis}${sign > 0 ? '+' : '-'}${step} F${feed}`);
   const temp = (bed: boolean, target: number) => ctl({ action: 'temp', bed, target }, `${bed ? 'bed' : 'nozzle'} → ${target}°`);
@@ -229,6 +278,13 @@
     return { kind: f?.kind ?? 'bambu', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
   }
 
+  // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
+  let adding = $state<'new' | 'known' | null>(null);
+  const keyOf = (x: { serial?: string | null; url?: string | null }) => x.serial ?? x.url;
+  const isKnown = (f: Found) => devices.some((d) => keyOf(d) === keyOf(f));
+  function openAdd(f?: Found) { form = blankForm(f); adding = f && isKnown(f) ? 'known' : 'new'; }
+  function modal(d: HTMLDialogElement) { d.showModal(); } // native modal: Esc closes, focus is trapped
+
   async function save() {
     const f = form;
     const device =
@@ -238,7 +294,7 @@
     try {
       devices.push(await invoke<Device>('add_device', { device, secret: f.secret || null }));
       form = blankForm();
-      found = found?.filter((x) => (x.serial ?? x.url) !== ((device as Device).serial ?? (device as Device).url)) ?? null;
+      adding = null;
       msg = `added ${device.name}`;
     } catch (e) { fail(e); }
   }
@@ -260,8 +316,7 @@
   async function scan() {
     scanning = true; found = null; msg = '';
     try {
-      const known = new Set(devices.map((d) => d.serial ?? d.url));
-      found = (await invoke<Found[]>('discover')).filter((f) => !known.has(f.serial ?? f.url));
+      found = await invoke<Found[]>('discover');
     } catch (e) { fail(e); }
     scanning = false;
   }
@@ -380,6 +435,7 @@
       <dt>ADDR</dt><dd class="dim">{where(d)}</dd>
     </dl>
     {#if s?.error}<div class="err">! {s.error}</div>{/if}
+    {#if dueTasks(d.id).length}<div class="warn">⚙ maintenance due: {dueTasks(d.id).map((t) => t.name).join(', ')}</div>{/if}
   {/snippet}
 
   {#if tab === 'dash' && sel}
@@ -388,6 +444,7 @@
     {@const st = stateOf(s)}
     {@const busy = st === 'printing' || st === 'paused'}
     {@const online = !!s?.online}
+    {@const shop = shopOf(d.id)}
     <div class="drill" role="tabpanel">
       <div class="drill-head">
         <button onclick={close}>[ &lt; back ]</button>
@@ -396,6 +453,7 @@
       </div>
 
       <div class="drill-grid">
+        <div class="controls">
         <div class="panel viewer">
           <div class="thumb">{@render screen(d, s, st)}</div>
           {#if hasCamera(d)}
@@ -410,6 +468,56 @@
             {/if}
           {/if}
           {@render stats(d, s, st)}
+        </div>
+
+        <section class="panel">
+          <h2>// upkeep</h2>
+          <form class="btns" onsubmit={(e) => { e.preventDefault(); const v = Number(new FormData(e.currentTarget).get('h')); if (v >= 0) saveShop(d.id, { hours: v }, true); }}>
+            <span>run time <b>{hrs(shop.hours)}</b></span>
+            <input name="h" type="number" min="0" step="0.1" placeholder="set h" aria-label="Set run hours" />
+            <button>[ set ]</button>
+          </form>
+          <p class="dim">counted while a job runs (not paused). Set it once if the machine already has hours on it.</p>
+          {#each shop.tasks as t, i}
+            {@const left = t.every - (shop.hours - t.last)}
+            <div class="row">
+              <span class={left <= 0 ? 'warn' : ''}>{t.name} <span class="dim">every {t.every} h ·</span> {left <= 0 ? 'DUE' : `${hrs(left)} left`}</span>
+              <span>
+                <button onclick={() => saveShop(d.id, { tasks: shop.tasks.map((x, j) => (j === i ? { ...x, last: shop.hours } : x)) })}>[ done ]</button>
+                <button class="danger" onclick={() => saveShop(d.id, { tasks: shop.tasks.filter((_, j) => j !== i) })}>[ rm ]</button>
+              </span>
+            </div>
+          {/each}
+          <form class="btns" onsubmit={async (e) => { e.preventDefault(); if (await saveShop(d.id, { tasks: [...shop.tasks, { name: newTask.name.trim(), every: Number(newTask.every), last: shop.hours }] })) newTask.name = ''; }}>
+            <input bind:value={newTask.name} placeholder={d.kind === 'grbl' ? 'check router brushes' : 'lube rails / swap nozzle'} aria-label="Maintenance task" required style="flex: 1; width: auto" />
+            <span class="dim">every</span><input type="number" min="0.1" step="0.1" bind:value={newTask.every} aria-label="Interval in hours" required /><span class="dim">h</span>
+            <button>[ + add ]</button>
+          </form>
+        </section>
+
+        <section class="panel">
+          <h2>// smart plugs</h2>
+          <p class="dim">switch a Shelly / Tasmota plug when a job starts, ends or alarms: dust collector, air assist, enclosure fan, or cut power on an alarm. Plugs must be reachable on the LAN.</p>
+          {#each shop.plugs as p, i}
+            <div class="row">
+              <span>{plugText(p)}</span>
+              <span>
+                <button onclick={() => testPlug(p)}>[ test ]</button>
+                <button class="danger" onclick={() => saveShop(d.id, { plugs: shop.plugs.filter((_, j) => j !== i) })}>[ rm ]</button>
+              </span>
+            </div>
+          {/each}
+          <form class="plugform" onsubmit={async (e) => { e.preventDefault(); if (await saveShop(d.id, { plugs: [...shop.plugs, { ...newPlug, delay: Number(newPlug.delay) || 0 }] })) newPlug.host = ''; }}>
+            <label>when <select bind:value={newPlug.event}>{#each Object.entries(EVENTS) as [v, l]}<option value={v}>{l}</option>{/each}</select></label>
+            <label>plug <select bind:value={newPlug.kind}>{#each Object.entries(PLUGS) as [v, l]}<option value={v}>{l}</option>{/each}</select></label>
+            <label>{newPlug.kind === 'url' ? 'url' : 'ip'} <input bind:value={newPlug.host} placeholder={newPlug.kind === 'url' ? 'http://homeassistant.local:8123/api/webhook/dust-on' : '192.168.1.40'} required /></label>
+            {#if newPlug.kind !== 'url'}
+              <label>turn <select bind:value={newPlug.on}><option value={true}>on</option><option value={false}>off</option></select></label>
+            {/if}
+            <label>after <input type="number" min="0" max="3600" bind:value={newPlug.delay} /> <span class="dim">s</span></label>
+            <div class="btns"><button type="button" onclick={() => testPlug(newPlug)}>[ test ]</button><button>[ + add rule ]</button></div>
+          </form>
+        </section>
         </div>
 
         <fieldset class="controls" disabled={!online}>
@@ -517,6 +625,26 @@
             {/if}
           </section>
 
+          <section class="panel">
+            <div class="title"><h2>// macros</h2>{#if busy}<span class="warn">locked: job running</span>{/if}</div>
+            <div class="btns">
+              {#each shop.macros as m, i}
+                <span class="macro">
+                  <button disabled={busy} title={m.gcode} onclick={() => runMacro(m)}>[ {m.name} ]</button><button class="link danger" aria-label="Remove {m.name}" onclick={() => saveShop(d.id, { macros: shop.macros.filter((_, j) => j !== i) })}>✕</button>
+                </span>
+              {:else}
+                <span class="dim">none yet: e.g. park, probe Z, cooldown</span>
+              {/each}
+            </div>
+            <form class="plugform" onsubmit={async (e) => { e.preventDefault(); if (await saveShop(d.id, { macros: [...shop.macros, { name: newMacro.name.trim(), gcode: newMacro.gcode }] })) newMacro = { name: '', gcode: '' }; }}>
+              <label>name <input bind:value={newMacro.name} placeholder="park" required /></label>
+              <label>g-code <span class="dim">(one command per line)</span>
+                <textarea bind:value={newMacro.gcode} rows="3" spellcheck="false" required placeholder={d.kind === 'grbl' ? 'G91\nG0 Z10\nG90\nG53 G0 X0 Y0' : d.kind === 'moonraker' ? 'PARK  (or any Klipper macro / G-code)' : 'G28\nM104 S0\nM140 S0'}></textarea>
+              </label>
+              <div><button>[ + add macro ]</button></div>
+            </form>
+          </section>
+
           <section class="panel console">
             <h2>// console</h2>
             <form class="trow" onsubmit={sendLine}>
@@ -531,6 +659,9 @@
       </div>
     </div>
   {:else if tab === 'dash'}
+    {#if devices.some(hasCamera)}
+      <div class="gridbar"><button onclick={toggleGrid}>{gridLive ? '[ stop live grid ]' : '[ live grid ]'}</button>{#if gridLive}<span class="dim">all cameras streaming · the P1S allows one viewer, so Bambu Studio / Handy lose its feed</span>{/if}</div>
+    {/if}
     <div class="grid" role="tabpanel">
       {#each devices as d (d.id)}
         {@const s = status[d.id]}
@@ -564,31 +695,41 @@
             </button>
           </div>
         {:else}
-          <p class="dim">none yet</p>
+          <p class="dim">none yet: scan the network below, or add one by hand.</p>
         {/each}
       </section>
 
       <section class="panel">
         <div class="title">
           <h2>// discover</h2>
-          <button onclick={scan} disabled={scanning}>{scanning ? '[ scanning… ]' : '[ scan network ]'}</button>
+          <span><button onclick={scan} disabled={scanning}>{scanning ? '[ scanning… ]' : '[ scan network ]'}</button>
+          <button onclick={() => openAdd()}>[ add by hand ]</button></span>
         </div>
         {#if found}
           {#each found as f}
             <div class="row">
               <span><span class="tag">{kindLabel[f.kind]}</span> {f.name} <span class="dim">{f.kind === 'bambu' ? `${f.model ?? ''} ${f.host}` : f.url}</span></span>
-              <button onclick={() => (form = blankForm(f))}>[ use ]</button>
+              {#if isKnown(f)}<span class="dim">added ✓</span>{:else}<button onclick={() => openAdd(f)}>[ + add ]</button>{/if}
             </div>
           {:else}
-            <p class="dim">nothing new. Bambu printers need LAN mode on; GRBL machines must be added by hand.</p>
+            <p class="dim">nothing found. Bambu printers need LAN mode on; GRBL machines must be added by hand.</p>
           {/each}
         {:else}
           <p class="dim">Bambu over SSDP (~8 s) + Klipper on the local /24.</p>
         {/if}
       </section>
 
-      <form class="panel" onsubmit={(e) => { e.preventDefault(); save(); }}>
-        <h2>// add device</h2>
+      {#if adding}
+        <dialog class="panel popup" use:modal onclose={() => (adding = null)} onclick={(e) => e.target === e.currentTarget && (adding = null)}>
+          <div>
+            <div class="title">
+              <h2>// {adding === 'known' ? form.name : 'add device'}</h2>
+              <button class="x" aria-label="close" onclick={() => (adding = null)}>✕</button>
+            </div>
+            {#if adding === 'known'}
+              <p>Already added.</p>
+            {:else}
+            <form onsubmit={(e) => { e.preventDefault(); save(); }}>
         <label>type
           <select bind:value={form.kind}>
             <option value="bambu">Bambu Lab (LAN mode)</option>
@@ -619,8 +760,12 @@
           <label>moonraker url <input bind:value={form.url} placeholder="http://192.168.1.60:7125" required /></label>
           <label>api key <span class="dim">(optional)</span> <input type="password" bind:value={form.secret} autocomplete="off" /></label>
         {/if}
-        <div><button type="submit">[ add ]</button></div>
-      </form>
+        <div class="row"><button type="button" onclick={() => (adding = null)}>[ cancel ]</button><button type="submit">[ add ]</button></div>
+            </form>
+            {/if}
+          </div>
+        </dialog>
+      {/if}
 
       <section class="panel">
         <h2>// notifications</h2>
@@ -798,4 +943,13 @@
   .log { margin: 0; max-height: 11rem; overflow: auto; font: inherit; font-size: .85rem; white-space: pre-wrap; background: var(--bg); border: 1px solid var(--line); padding: .5rem; }
 
   @media (prefers-reduced-motion: reduce) { .cursor, .badge.live { animation: none; } .bar { transition: none; } }
+  .popup { padding: 0; width: min(32rem, 92vw); max-height: 90vh; color: inherit; }
+  .popup > div, .popup form { padding: 1rem; display: flex; flex-direction: column; gap: .6rem; }
+  .popup form { padding: 0; }
+  .popup::backdrop { background: rgb(0 0 0 / .6); }
+  .x { border: none; font-size: 1.1rem; padding: 0 .3rem; }
+  .plugform { display: flex; flex-direction: column; gap: .4rem; }
+  .plugform textarea { font: inherit; background: inherit; color: inherit; border: 1px solid var(--line); padding: .3rem; }
+  .macro { display: inline-flex; align-items: center; }
+  .gridbar { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
 </style>

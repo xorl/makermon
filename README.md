@@ -46,6 +46,14 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
 - **Console:** send one G-code line at a time.
 - **Camera:** the control page shows the full-frame-rate feed: the P1S's own stream, Fluidd's MJPEG `stream_url`, or a GRBL camera URL (MJPEG streams run at full rate; plain JPEG URLs are polled at up to 10 fps). A dropped feed retries after 2, 4, 8, 16 and 30 s, then stops and offers **retry camera** after a 15 s cooldown, so a busy camera isn't hammered. The P1S allows only one camera viewer at a time, so Bambu Studio or Handy watching it causes `Connection reset by peer`.
 
+- **Macros:** named buttons that send G-code one line at a time (park, probe Z, cooldown, or a Klipper macro name). Each line passes the same safety rule as the console and the run stops at the first refused line.
+- **Upkeep:** run hours are counted while a job is running (paused time doesn't count). Add tasks such as "lube rails every 200 h"; a notification fires when one is due, the dashboard card shows it, and **done** resets it. You can set the hours once if the machine already has time on it.
+- **Smart plugs:** rules such as "when the job starts → Shelly 192.168.1.40 on" or "when the job ends → off after 60 s" (dust collector run-on), or "job fails / alarm → off" to cut power. Supports Shelly Gen2+/Plus/Pro, Shelly Gen1, Tasmota, and any URL fetched with GET (e.g. a Home Assistant webhook that allows GET). It only uses relay 0; use a custom URL for other channels. A delayed rule is skipped if the job state flipped back in the meantime. A plug that fails to switch sends a notification. **test** switches a plug immediately.
+
+Dashboard → **live grid** streams every camera at once. The P1S allows only one viewer, so Bambu Studio or Handy will lose its feed.
+
+All of this is saved per device in `shop.json` next to `devices.json`. Run hours are saved when a job stops, so a crash mid-job loses that job's time.
+
 Safety rule (in `printers::check`): jog, home, unlock and console G-code are refused while a job is running. On GRBL, extra lines would also break gSender's stream. Pause, resume, stop and overrides always work. Commands are refused while a device is offline, so nothing queues up to run later.
 
 Bambu: recent firmware only accepts LAN control commands with LAN Only and Developer Mode turned on.

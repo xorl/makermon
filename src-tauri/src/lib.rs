@@ -1,6 +1,7 @@
 mod codes;
 mod discover;
 mod printers;
+mod shop;
 mod tray;
 
 use std::{
@@ -59,6 +60,9 @@ struct Mon {
     settings: Mutex<Settings>,
     /// Last text shown in the tray menu, to skip rebuilding it when nothing visible changed.
     tray_key: Mutex<String>,
+    shop: Mutex<HashMap<String, shop::Shop>>,
+    /// When each device's last status arrived, to add up run hours.
+    seen: Mutex<HashMap<String, std::time::Instant>>,
     http: reqwest::Client,
 }
 
@@ -153,6 +157,15 @@ fn devices_path(app: &AppHandle) -> Result<PathBuf, String> {
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("settings.json"))
 }
+fn shop_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("shop.json"))
+}
+fn save_shop(app: &AppHandle) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&*app.state::<Mon>().shop.lock().unwrap()).unwrap();
+    let path = shop_path(app)?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
 fn save(app: &AppHandle) -> Result<(), String> {
     let path = devices_path(app)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -190,11 +203,12 @@ fn on_status(app: &AppHandle, new: Status) {
     let prev = app.state::<Mon>().statuses.lock().unwrap().insert(new.id.clone(), new.clone());
     let _ = app.emit("status", &new);
     tray::refresh(app);
+    let prev = prev.unwrap_or_default();
+    workshop(app, &prev, &new);
     let Settings { notify: on, milestones: marks, .. } = app.state::<Mon>().settings.lock().unwrap().clone();
     if !on {
         return;
     }
-    let prev = prev.unwrap_or_default();
     if let Some(m) = printers::milestone(&prev, &new, &marks) {
         let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
         notify(app, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
@@ -203,6 +217,51 @@ fn on_status(app: &AppHandle, new: Status) {
             notify(app, format!("{} {verb}", new.name), new.file.unwrap_or_default());
         }
     }
+}
+
+/// Run hours + maintenance reminders, and smart-plug rules. Independent of the notification switch.
+fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
+    let mon = app.state::<Mon>();
+    let now = std::time::Instant::now();
+    let gap = mon.seen.lock().unwrap().insert(new.id.clone(), now).map(|t| now - t);
+    // ponytail: hours are saved when a job stops, so a crash mid-job loses that job's time.
+    let (due, plugs) = {
+        let mut shops = mon.shop.lock().unwrap();
+        let shop = shops.entry(new.id.clone()).or_default();
+        let running = new.online && prev.state == "printing" && new.state == "printing";
+        let due = match gap.filter(|g| running && g.as_secs() < 120) {
+            Some(g) => shop::tick(shop, g.as_secs_f64() / 3600.0),
+            None => vec![],
+        };
+        let events = if new.online { shop::events(&prev.state, &new.state) } else { vec![] };
+        (due, shop.plugs.iter().filter(|p| events.contains(&p.event)).cloned().collect::<Vec<_>>())
+    };
+    if prev.state == "printing" && new.state != "printing" || !due.is_empty() {
+        if let Err(e) = save_shop(app) {
+            eprintln!("shop.json: {e}");
+        }
+    }
+    for task in due {
+        notify(app, format!("{}: maintenance due", new.name), task);
+    }
+    for p in plugs {
+        let (a, id, name) = (app.clone(), new.id.clone(), new.name.clone());
+        spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(p.delay.into())).await;
+            let state = a.state::<Mon>().statuses.lock().unwrap().get(&id).map(|s| s.state.clone()).unwrap_or_default();
+            if p.delay > 0 && !shop::still(p.event, &state) {
+                return; // e.g. the next job started during the dust collector's run-on
+            }
+            if let Err(e) = fire(&a.state::<Mon>().http, &p).await {
+                notify(&a, format!("{name}: smart plug failed"), e); // an interlock that didn't switch must be loud
+            }
+        });
+    }
+}
+
+async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
+    let url = shop::url(p)?;
+    http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
 }
 
 fn notify(app: &AppHandle, title: String, body: String) {
@@ -292,6 +351,9 @@ fn remove_device(app: AppHandle, id: String) -> Result<(), String> {
     mon.ctl.lock().unwrap().remove(&id);
     mon.devices.lock().unwrap().retain(|d| d.id() != id);
     save(&app)?;
+    if mon.shop.lock().unwrap().remove(&id).is_some() {
+        save_shop(&app)?;
+    }
     tray::refresh(&app);
     set_secret(&device_key(&id), None)
 }
@@ -442,6 +504,34 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_shop(mon: State<Mon>) -> HashMap<String, shop::Shop> {
+    mon.shop.lock().unwrap().clone()
+}
+
+/// Saves a device's tasks, macros and plug rules. Run hours are counted here, so the UI's copy is only used with `set_hours`.
+#[tauri::command]
+fn set_shop(app: AppHandle, id: String, mut shop: shop::Shop, set_hours: bool) -> Result<(), String> {
+    shop::validate(&shop)?;
+    if !(shop.hours >= 0.0) {
+        return Err("run hours can't be negative".into());
+    }
+    {
+        let mon = app.state::<Mon>();
+        let mut shops = mon.shop.lock().unwrap();
+        if !set_hours {
+            shop.hours = shops.get(&id).map_or(0.0, |s| s.hours);
+        }
+        shops.insert(id, shop);
+    }
+    save_shop(&app)
+}
+
+#[tauri::command]
+async fn test_plug(app: AppHandle, plug: shop::Plug) -> Result<(), String> {
+    fire(&app.state::<Mon>().http, &plug).await
+}
+
+#[tauri::command]
 async fn test_notify(app: AppHandle) -> Result<(), String> {
     let (title, body) = ("MakerMon test", "Notifications are working");
     app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())?;
@@ -468,6 +558,14 @@ pub fn run() {
             };
             match std::fs::read_to_string(settings_path(&h)?) {
                 Ok(s) => *h.state::<Mon>().settings.lock().unwrap() = serde_json::from_str(&s)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            match std::fs::read_to_string(shop_path(&h)?) {
+                Ok(s) => {
+                    let shops = serde_json::from_str(&s)?;
+                    *h.state::<Mon>().shop.lock().unwrap() = shops;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -500,7 +598,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
-            get_settings, set_settings
+            get_settings, set_settings, get_shop, set_shop, test_plug
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

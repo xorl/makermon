@@ -23,7 +23,7 @@
   ];
   const THUMB_EVERY = 20_000; // ms between dashboard thumbnail grabs
 
-  let tab = $state<'dash' | 'config'>('dash');
+  let tab = $state<'dash' | 'history' | 'config'>('dash');
   let theme = $state(document.documentElement.dataset.theme || 'vesper');
   let scanlines = $state(localStorage.getItem('scanlines') === '1'); // CRT lines over camera images; off = clean picture
   let devices = $state<Device[]>([]);
@@ -73,6 +73,12 @@
   const EVENTS = { start: 'job starts', end: 'job ends (any reason)', alarm: 'job fails / alarm' } as const;
   const PLUGS = { shelly: 'Shelly (Gen2/3/4, Plus, Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
   let gridLive = $state(false);
+  // Job history (history.jsonl): one record per finished job.
+  type Job = { device: string; name: string; file: string; start: number; end: number; run_s: number; result: string; partial: boolean };
+  let jobs = $state<Job[]>([]);
+  let hDev = $state('all');
+  let hDays = $state(30);
+  let hTip = $state<{ i: number } | null>(null);
   let update = $state<{ version: string; current: string } | null>(null);
   let updateHidden = $state(false);
   const PRESETS: [string, number, number][] = [['PLA', 210, 60], ['PETG', 240, 80], ['ABS', 255, 100], ['off', 0, 0]];
@@ -103,6 +109,7 @@
         if (d) { tab = 'dash'; open(d); }
       }),
       listen<{ version: string; current: string }>('update', (e) => (update = e.payload)),
+      listen<Job>('job', (e) => (jobs = [...jobs, e.payload])),
       listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
       listen<{ id: string; error: string; attempt: number; of: number; wait: number }>('camera_retry', (e) => {
         const { id, error, attempt, of, wait } = e.payload;
@@ -255,6 +262,55 @@
       msg = v ? `MakerMon ${v} is available` : 'MakerMon is up to date';
       if (v) updateHidden = false;
     } catch (e) { fail(e); }
+  }
+
+  // ---------- job history ----------
+
+  const loadHistory = () => invoke<Job[]>('history').then((j) => (jobs = j)).catch(fail);
+  const RESULT: Record<string, string> = { done: 'finished', failed: 'failed', cancelled: 'cancelled', alarm: 'alarm', idle: 'stopped' };
+  const dayKey = (d: Date) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  const hCut = $derived(Date.now() / 1000 - hDays * 86400);
+  const hJobs = $derived(jobs.filter((j) => (hDev === 'all' || j.device === hDev) && j.end >= hCut));
+  // Every device that has history, named as it is now (or was, if removed).
+  const hDevices = $derived([...new Map(jobs.map((j) => [j.device, devices.find((d) => d.id === j.device)?.name ?? j.name])).entries()]);
+  const summary = (js: Job[]) => {
+    const h = js.reduce((a, j) => a + j.run_s, 0) / 3600;
+    const ok = js.filter((j) => j.result === 'done').length;
+    return { n: js.length, h, rate: js.length ? Math.round((ok / js.length) * 100) : null, avg: js.length ? h / js.length : 0 };
+  };
+  const hStats = $derived(summary(hJobs));
+  // ponytail: a job's hours land on the day it ended; split across midnight if day-level accuracy ever matters.
+  const hDaysData = $derived.by(() => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const out = Array.from({ length: hDays }, (_, i) => {
+      const date = new Date(today); date.setDate(date.getDate() - (hDays - 1 - i));
+      return { date, h: 0, n: 0 };
+    });
+    const idx = new Map(out.map((d, i) => [dayKey(d.date), i]));
+    for (const j of hJobs) {
+      const i = idx.get(dayKey(new Date(j.end * 1000)));
+      if (i != null) { out[i].h += j.run_s / 3600; out[i].n++; }
+    }
+    return out;
+  });
+  // Chart geometry (viewBox units; the SVG scales to the panel width).
+  const CW = 720, CH = 200, PL = 40, PB = 22, PT = 10;
+  const hStep = $derived([0.5, 1, 2, 4, 6, 12, 24].find((s) => s * 4 >= Math.max(...hDaysData.map((d) => d.h), 0.5)) ?? 24);
+  const hMax = $derived(Math.max(hStep, Math.ceil(Math.max(...hDaysData.map((d) => d.h)) / hStep) * hStep));
+  const bw = $derived((CW - PL) / hDays);
+  const yOf = (h: number) => PT + (CH - PT - PB) * (1 - h / hMax);
+  /** Bar with 4px rounded top, square on the baseline. */
+  function barPath(x: number, w: number, h: number) {
+    const y = yOf(h), base = CH - PB, r = Math.min(4, w / 2, base - y);
+    return `M${x},${base}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${base}Z`;
+  }
+  const shortDate = (d: Date) => d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const dur = (s: number) => (s < 3600 ? `${Math.round(s / 60)}m` : `${Math.floor(s / 3600)}h ${String(Math.round((s % 3600) / 60)).padStart(2, '0')}m`);
+  async function exportHistory() {
+    try { msg = `saved ${await invoke<string>('export_history')}`; } catch (e) { fail(e); }
+  }
+  async function clearHistory() {
+    try { await invoke('clear_history'); jobs = []; msg = 'job history cleared'; } catch (e) { fail(e); }
   }
 
   const loadShops = () => invoke<Record<string, Shop>>('get_shop').then((s) => (shops = s)).catch(fail);
@@ -421,6 +477,7 @@
     <div class="brand"><span class="prompt">&gt;_</span> MAKERMON<span class="cursor">█</span></div>
     <div class="tabs" role="tablist" aria-label="Sections">
       <button role="tab" aria-selected={tab === 'dash'} onclick={() => (tab = 'dash')}>[ DASHBOARD ]</button>
+      <button role="tab" aria-selected={tab === 'history'} onclick={() => { tab = 'history'; loadHistory(); }}>[ HISTORY ]</button>
       <button role="tab" aria-selected={tab === 'config'} onclick={() => (tab = 'config')}>[ CONFIG ]</button>
     </div>
     <div class="sys dim">
@@ -714,6 +771,89 @@
           <button onclick={() => (tab = 'config')}>[ open config ]</button>
         </div>
       {/each}
+    </div>
+  {:else if tab === 'history'}
+    <div class="history" role="tabpanel">
+      <div class="gridbar">
+        <label>machine <select bind:value={hDev}><option value="all">all machines</option>{#each hDevices as [id, name] (id)}<option value={id}>{name}</option>{/each}</select></label>
+        <label>range <select bind:value={hDays}>{#each [7, 30, 90, 365] as n}<option value={n}>last {n} days</option>{/each}</select></label>
+        <span class="spacer"></span>
+        <button onclick={exportHistory} disabled={!jobs.length}>[ export csv ]</button>
+        <button class="danger" disabled={!jobs.length} onblur={() => (confirming = null)} onclick={() => confirmThen('clearhist', clearHistory)}>{confirming === 'clearhist' ? '[ confirm clear ]' : '[ clear ]'}</button>
+      </div>
+
+      <div class="tiles">
+        <div class="panel"><span class="dim">JOBS</span><b>{hStats.n}</b></div>
+        <div class="panel"><span class="dim">RUN TIME</span><b>{hStats.h.toFixed(1)} h</b></div>
+        <div class="panel"><span class="dim">FINISHED</span><b>{hStats.rate == null ? '---' : `${hStats.rate}%`}</b></div>
+        <div class="panel"><span class="dim">AVG JOB</span><b>{hStats.n ? dur(hStats.avg * 3600) : '---'}</b></div>
+      </div>
+
+      <section class="panel">
+        <h2>// run hours per day</h2>
+        {#if hJobs.length}
+          <div class="chart">
+            <svg viewBox="0 0 {CW} {CH}" role="img" aria-label="Run hours per day, last {hDays} days: {hStats.h.toFixed(1)} hours over {hStats.n} jobs. The table below lists every job.">
+              {#each Array.from({ length: Math.round(hMax / hStep) + 1 }, (_, i) => i * hStep) as v}
+                <line x1={PL} x2={CW} y1={yOf(v)} y2={yOf(v)} class="gridline" />
+                <text x={PL - 6} y={yOf(v) + 4} text-anchor="end" class="axis">{v}h</text>
+              {/each}
+              {#each hDaysData as d, i}
+                {#if d.h > 0}<path d={barPath(PL + i * bw + 1, Math.max(bw - 2, 1), d.h)} class="bar" class:hot={hTip?.i === i} />{/if}
+                {#if i % Math.ceil(hDays / 6) === 0}<text x={PL + i * bw + bw / 2} y={CH - 6} text-anchor="middle" class="axis">{shortDate(d.date)}</text>{/if}
+                <!-- hit target: the whole column, wider than the bar -->
+                <rect x={PL + i * bw} y={PT} width={bw} height={CH - PT - PB} fill="transparent" role="presentation" onmouseenter={() => (hTip = { i })} onmouseleave={() => (hTip = null)} />
+              {/each}
+            </svg>
+            {#if hTip}
+              {@const d = hDaysData[hTip.i]}
+              <div class="tip" style="left: {((PL + hTip.i * bw + bw / 2) / CW) * 100}%">
+                <b>{shortDate(d.date)}</b><br />{d.h.toFixed(1)} h · {d.n} job{d.n === 1 ? '' : 's'}
+              </div>
+            {/if}
+          </div>
+        {:else}
+          <p class="dim">no finished jobs in this range yet. Jobs are recorded from now on, as each one ends.</p>
+        {/if}
+      </section>
+
+      {#if hDev === 'all' && hDevices.length > 1}
+        <section class="panel">
+          <h2>// by machine</h2>
+          <table>
+            <thead><tr><th>machine</th><th>jobs</th><th>run time</th><th>finished</th><th>avg job</th></tr></thead>
+            <tbody>
+              {#each hDevices as [id, name] (id)}
+                {@const st = summary(hJobs.filter((j) => j.device === id))}
+                <tr><td>{name}</td><td>{st.n}</td><td>{st.h.toFixed(1)} h</td><td>{st.rate == null ? '---' : `${st.rate}%`}</td><td>{st.n ? dur(st.avg * 3600) : '---'}</td></tr>
+              {/each}
+            </tbody>
+          </table>
+        </section>
+      {/if}
+
+      <section class="panel">
+        <h2>// jobs</h2>
+        {#if hJobs.length}
+          <table>
+            <thead><tr><th>ended</th><th>machine</th><th>file</th><th>run time</th><th>result</th></tr></thead>
+            <tbody>
+              {#each hJobs.toReversed().slice(0, 200) as j (j.device + j.end)}
+                <tr>
+                  <td>{new Date(j.end * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</td>
+                  <td>{devices.find((d) => d.id === j.device)?.name ?? j.name}</td>
+                  <td class="file">{j.file || '---'}</td>
+                  <td>{dur(j.run_s)}{#if j.partial}<span class="dim" title="MakerMon started mid-job, so only part of it was seen"> +</span>{/if}</td>
+                  <td><span class="tag {j.result}">{RESULT[j.result] ?? j.result}</span></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+          {#if hJobs.length > 200}<p class="dim">showing the latest 200; export the CSV for all of them.</p>{/if}
+        {:else}
+          <p class="dim">none yet</p>
+        {/if}
+      </section>
     </div>
   {:else}
     <div class="config" role="tabpanel">
@@ -1035,4 +1175,21 @@
   .plugform textarea { font: inherit; background: inherit; color: inherit; border: 1px solid var(--line); padding: .3rem; }
   .macro { display: inline-flex; align-items: center; }
   .gridbar { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
+  .history { display: flex; flex-direction: column; gap: 1rem; }
+  .spacer { flex: 1; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1rem; }
+  .tiles .panel { gap: .2rem; }
+  .tiles b { font-size: 1.6rem; color: var(--accent); text-shadow: var(--glow); }
+  .chart { position: relative; }
+  .chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .gridline { stroke: var(--line); stroke-width: 1; stroke-dasharray: 2 3; }
+  .axis { fill: var(--dim); font-size: 11px; font-family: inherit; }
+  .bar { fill: var(--accent); opacity: .85; }
+  .bar.hot { opacity: 1; }
+  .tip { position: absolute; top: 0; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--line); padding: .3rem .5rem; font-size: .8rem; pointer-events: none; white-space: nowrap; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th { text-align: left; color: var(--dim); font-weight: normal; border-bottom: 1px solid var(--line); padding: .3rem .4rem; }
+  td { border-bottom: 1px dashed var(--line); padding: .3rem .4rem; }
+  td.file { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag.done { color: var(--ok); } .tag.failed, .tag.alarm { color: var(--err); } .tag.cancelled, .tag.idle { color: var(--warn); }
 </style>

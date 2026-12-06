@@ -130,6 +130,34 @@ pub fn validate(s: &Shop) -> Result<(), String> {
     s.plugs.iter().try_for_each(|p| url(p).map(drop))
 }
 
+// ---------- job history (history.jsonl, one finished job per line) ----------
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Job {
+    pub device: String,
+    /// Device name at the time, so jobs of removed machines still read well.
+    pub name: String,
+    pub file: String,
+    /// Unix seconds.
+    pub start: u64,
+    pub end: u64,
+    /// Time actually running (paused time excluded), from the run-hours counter.
+    pub run_s: u64,
+    /// done | failed | cancelled | alarm | … (the state the job ended in)
+    pub result: String,
+    /// MakerMon started mid-job, so `start` and `run_s` only cover the part it saw.
+    pub partial: bool,
+}
+
+pub fn csv(jobs: &[Job]) -> String {
+    let q = |s: &str| if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
+    let mut out = String::from("device,file,start_unix,end_unix,run_minutes,result,partial\n");
+    for j in jobs {
+        out += &format!("{},{},{},{},{:.1},{},{}\n", q(&j.name), q(&j.file), j.start, j.end, j.run_s as f64 / 60.0, q(&j.result), j.partial);
+    }
+    out
+}
+
 // ---------- "walk away" alerts ----------
 
 /// Per-device memory for the bed cool-down and stall alerts.
@@ -246,5 +274,8 @@ mod tests {
         assert!(tick(&mut s, 9.9).is_empty());
         assert_eq!(tick(&mut s, 0.2), ["lube"]);
         assert!(tick(&mut s, 1.0).is_empty()); // only once
+
+        let j = Job { device: "1".into(), name: "P1S".into(), file: "a, \"b\".gcode".into(), start: 1, end: 61, run_s: 60, result: "done".into(), partial: false };
+        assert_eq!(csv(&[j]).lines().nth(1).unwrap(), "P1S,\"a, \"\"b\"\".gcode\",1,61,1.0,done,false");
     }
 }

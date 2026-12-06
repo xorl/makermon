@@ -67,6 +67,8 @@ struct Mon {
     /// Newer GitHub release found by the update check: (version tag, release page URL).
     update: Mutex<Option<(String, String)>>,
     watch: Mutex<HashMap<String, shop::Watch>>,
+    /// Jobs in progress: (record so far, run hours at its start).
+    jobs: Mutex<HashMap<String, (shop::Job, f64)>>,
     http: reqwest::Client,
 }
 
@@ -254,6 +256,9 @@ fn write_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(path, serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
 }
+fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("history.jsonl"))
+}
 fn save(app: &AppHandle) -> Result<(), String> {
     let path = devices_path(app)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -335,6 +340,7 @@ fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
             None => vec![],
         };
         let events = if new.online { shop::events(&prev.state, &new.state) } else { vec![] };
+        record_job(app, &events, prev, new, shop.hours);
         (due, shop.plugs.iter().filter(|p| events.contains(&p.event)).cloned().collect::<Vec<_>>())
     };
     if prev.state == "printing" && new.state != "printing" || !due.is_empty() {
@@ -358,6 +364,41 @@ fn workshop(app: &AppHandle, prev: &Status, new: &Status) {
             }
         });
     }
+}
+
+/// Job history: remember a job when it starts, append it to history.jsonl when it ends.
+fn record_job(app: &AppHandle, events: &[shop::Event], prev: &Status, new: &Status, hours: f64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let mon = app.state::<Mon>();
+    let mut jobs = mon.jobs.lock().unwrap();
+    if events.contains(&shop::Event::Start) {
+        let job = shop::Job {
+            device: new.id.clone(), name: new.name.clone(), file: new.file.clone().unwrap_or_default(),
+            start: now, end: 0, run_s: 0, result: String::new(), partial: prev.state.is_empty(),
+        };
+        jobs.insert(new.id.clone(), (job, hours));
+    }
+    if !events.contains(&shop::Event::End) {
+        return;
+    }
+    let Some((mut job, h0)) = jobs.remove(&new.id) else { return };
+    drop(jobs);
+    job.end = now;
+    job.run_s = ((hours - h0) * 3600.0).max(0.0) as u64;
+    job.result = new.state.clone();
+    if job.file.is_empty() {
+        job.file = new.file.clone().or(prev.file.clone()).unwrap_or_default();
+    }
+    // ponytail: append-only file read whole by the History tab; fine for years of jobs, rotate if it ever gets slow.
+    let line = serde_json::to_string(&job).unwrap() + "\n";
+    let res = history_path(app).and_then(|p| {
+        use std::io::Write;
+        std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| e.to_string())
+    });
+    if let Err(e) = res {
+        eprintln!("history.jsonl: {e}");
+    }
+    let _ = app.emit("job", &job);
 }
 
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
@@ -759,6 +800,35 @@ fn set_shop(app: AppHandle, id: String, mut shop: shop::Shop, set_hours: bool) -
     save_shop(&app)
 }
 
+fn read_history(app: &AppHandle) -> Result<Vec<shop::Job>, String> {
+    match std::fs::read_to_string(history_path(app)?) {
+        Ok(s) => Ok(s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()), // a torn last line is skipped
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn history(app: AppHandle) -> Result<Vec<shop::Job>, String> {
+    read_history(&app)
+}
+
+#[tauri::command]
+fn clear_history(app: AppHandle) -> Result<(), String> {
+    match std::fs::remove_file(history_path(&app)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Writes makermon-history.csv to the Downloads folder and returns its path.
+#[tauri::command]
+fn export_history(app: AppHandle) -> Result<String, String> {
+    let path = app.path().download_dir().map_err(|e| e.to_string())?.join("makermon-history.csv");
+    std::fs::write(&path, shop::csv(&read_history(&app)?)).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 #[tauri::command]
 async fn test_plug(app: AppHandle, plug: shop::Plug) -> Result<(), String> {
     fire(&app.state::<Mon>().http, &plug).await
@@ -853,7 +923,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
-            get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now
+            get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

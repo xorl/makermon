@@ -94,6 +94,16 @@ macOS lists the certificate as "not trusted". That's expected for a self-signed 
 
 The release workflow then signs the macOS build with it. Without the secrets it signs ad-hoc.
 
+## Job history
+
+The **HISTORY** tab lists every job as it ends, for every machine: when it ended, the file, run time (paused time doesn't count) and the result (finished, failed, cancelled, alarm, stopped). Filter by machine and range (7 / 30 / 90 / 365 days) to see:
+
+- totals: jobs, run hours, % finished, average job length
+- a run-hours-per-day bar chart (hover a day for its hours and job count)
+- a per-machine table when showing all machines
+
+**export csv** saves `makermon-history.csv` to your Downloads folder, and **clear** (asks twice) deletes the history. It's kept in `history.jsonl` next to `devices.json`, one line per job. Jobs that MakerMon started watching mid-way are marked `+`, because only the part it saw is counted. A job's hours count on the day it ended. Nothing from before this version is recorded.
+
 ## Error messages
 
 - **Bambu:** `print_error` and HMS codes are translated using Bambu Lab's public code list (`e.bambulab.com/query.php`). It is fetched at launch and cached in the app cache folder, so it still works on a LAN-only network after one online run.
@@ -106,6 +116,7 @@ Pick one under Config → Appearance: Matrix (default), Amber CRT, Dracula, Nord
 
 ## Where things are stored
 
+- Job history: `history.jsonl`, workshop extras: `shop.json` (same folder).
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
 - Secrets (Bambu access codes, Moonraker API keys, the Discord webhook URL) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
 

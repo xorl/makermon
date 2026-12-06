@@ -42,8 +42,8 @@
   let discordSet = $state(false);
   let discordUrl = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
-  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, milestones: [100] });
+  type Settings = { notify: boolean; discord: boolean; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -69,7 +69,7 @@
   let newMacro = $state({ name: '', gcode: '' });
   let newPlug = $state<Plug>({ event: 'start', kind: 'shelly', host: '', on: true, delay: 0 });
   const EVENTS = { start: 'job starts', end: 'job ends (any reason)', alarm: 'job fails / alarm' } as const;
-  const PLUGS = { shelly: 'Shelly (Gen2+/Plus/Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
+  const PLUGS = { shelly: 'Shelly (Gen2/3/4, Plus, Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
   let gridLive = $state(false);
   const PRESETS: [string, number, number][] = [['PLA', 210, 60], ['PETG', 240, 80], ['ABS', 255, 100], ['off', 0, 0]];
 
@@ -813,6 +813,11 @@
           {#if isMac}
             <label><input type="checkbox" checked={cfg.hide_dock} disabled={!cfg.tray} onchange={() => saveSettings({ hide_dock: !cfg.hide_dock })} /> hide the Dock icon while the window is closed <span class="dim">(it returns with the window, so Cmd+Tab keeps working)</span></label>
           {/if}
+        </div>
+        <h3>startup</h3>
+        <div class="checks">
+          <label><input type="checkbox" checked={cfg.autostart} onchange={() => saveSettings({ autostart: !cfg.autostart })} /> start MakerMon when I log in <span class="dim">({isMac ? 'a login item' : 'Windows startup apps'})</span></label>
+          <label><input type="checkbox" checked={cfg.start_minimized} onchange={() => saveSettings({ start_minimized: !cfg.start_minimized })} /> start minimized <span class="dim">({cfg.tray ? 'only the tray icon shows; it keeps watching and notifying' : 'to the ' + (isMac ? 'Dock' : 'taskbar')})</span></label>
         </div>
       </section>
 

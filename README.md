@@ -27,12 +27,14 @@ Discord is an optional extra on top: once a webhook is saved, tick **post alerts
 
 ## Tray icon
 
-Config → Appearance → **tray icon**. It lists each device with its state, % and time left, plus Show and Quit. Click a device to open its controls.
+Config → **tray**. It lists each device with its state, % and time left, plus Show and Quit. Click a device to open its controls.
 
 - **macOS:** the icon sits in the menu bar, with the % of running prints next to it, and the Dock icon goes away.
 - **Windows:** the icon sits in the system tray. Hovering shows the summary. Left-click opens MakerMon and right-click opens the menu. New tray icons may land in the overflow (^) area; drag it onto the taskbar to keep it visible.
 
 With the tray on, the window's close button only hides MakerMon, so it keeps watching and notifying. Use **Quit** in the tray to exit. Turning the tray off brings the window back.
+
+**Startup** (same section): **start MakerMon when I log in** adds a login item on macOS (System Settings → General → Login Items) or a startup app on Windows. **start minimized** opens MakerMon in the tray only, or minimized to the Dock/taskbar when the tray is off. If you remove the login item in the OS, the checkbox follows. Turn it on from the installed app, not `npm run tauri dev`, or the login item points at the dev build.
 
 ## Controls (click a device on the dashboard)
 
@@ -48,7 +50,7 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
 
 - **Macros:** named buttons that send G-code one line at a time (park, probe Z, cooldown, or a Klipper macro name). Each line passes the same safety rule as the console and the run stops at the first refused line.
 - **Upkeep:** run hours are counted while a job is running (paused time doesn't count). Add tasks such as "lube rails every 200 h"; a notification fires when one is due, the dashboard card shows it, and **done** resets it. You can set the hours once if the machine already has time on it.
-- **Smart plugs:** rules such as "when the job starts → Shelly 192.168.1.40 on" or "when the job ends → off after 60 s" (dust collector run-on), or "job fails / alarm → off" to cut power. Supports Shelly Gen2+/Plus/Pro, Shelly Gen1, Tasmota, and any URL fetched with GET (e.g. a Home Assistant webhook that allows GET). It only uses relay 0; use a custom URL for other channels. A delayed rule is skipped if the job state flipped back in the meantime. A plug that fails to switch sends a notification. **test** switches a plug immediately.
+- **Smart plugs:** rules such as "when the job starts → Shelly 192.168.1.40 on" or "when the job ends → off after 60 s" (dust collector run-on), or "job fails / alarm → off" to cut power. Supports Shelly Gen2/3/4 (Plus, Pro), Shelly Gen1, Tasmota, and any URL fetched with GET (e.g. a Home Assistant webhook that allows GET). It only uses relay 0; use a custom URL for other channels. A delayed rule is skipped if the job state flipped back in the meantime. A plug that fails to switch sends a notification. **test** switches a plug immediately.
 
 Dashboard → **live grid** streams every camera at once. The P1S allows only one viewer, so Bambu Studio or Handy will lose its feed.
 

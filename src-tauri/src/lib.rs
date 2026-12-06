@@ -18,6 +18,7 @@ use tauri::{
     ipc::{Channel, Response},
     AppHandle, Emitter, Manager, State,
 };
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 
 /// Saved to devices.json in the app config dir. Secrets (access codes, API keys) are NOT in here:
@@ -80,12 +81,16 @@ struct Settings {
     hide_dock: bool,
     /// The close button hides the window to the tray instead of quitting (only while the tray is on).
     close_to_tray: bool,
+    /// Launch at login (macOS login item / Windows Run key). The OS holds the real value; see get_settings.
+    autostart: bool,
+    /// Open hidden in the tray (or minimized when the tray is off) instead of showing the window.
+    start_minimized: bool,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, milestones: vec![100] }
+        Self { notify: true, discord: true, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, milestones: vec![100] }
     }
 }
 
@@ -481,8 +486,11 @@ fn set_discord(url: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_settings(mon: State<Mon>) -> Settings {
-    mon.settings.lock().unwrap().clone()
+fn get_settings(app: AppHandle, mon: State<Mon>) -> Settings {
+    let mut s = mon.settings.lock().unwrap().clone();
+    // The user may have removed the login item in System Settings / Task Manager: report what the OS says.
+    s.autostart = app.autolaunch().is_enabled().unwrap_or(s.autostart);
+    s
 }
 
 #[tauri::command]
@@ -492,6 +500,11 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     }
     settings.milestones.sort_unstable();
     settings.milestones.dedup();
+    let al = app.autolaunch();
+    if al.is_enabled().ok() != Some(settings.autostart) {
+        let r = if settings.autostart { al.enable() } else { al.disable() };
+        r.map_err(|e| format!("start on login: {e}"))?;
+    }
     let path = settings_path(&app)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(path, serde_json::to_string_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
@@ -547,6 +560,7 @@ pub fn run() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(Mon::default())
         .setup(|app| {
             let h = app.handle().clone();
@@ -578,6 +592,18 @@ pub fn run() {
             }
             *h.state::<Mon>().devices.lock().unwrap() = devices;
             tray::create(&h)?;
+            // The window starts invisible (tauri.conf.json), so "start minimized" never flashes it on screen.
+            let s = h.state::<Mon>().settings.lock().unwrap().clone();
+            match (s.start_minimized, s.tray) {
+                (false, _) => tray::show(&h),
+                (true, true) => tray::hide(&h),
+                (true, false) => {
+                    if let Some(w) = h.get_webview_window("main") {
+                        w.show()?;
+                        w.minimize()?;
+                    }
+                }
+            }
             Ok(())
         })
         .on_window_event(|w, e| {

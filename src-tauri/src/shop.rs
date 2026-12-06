@@ -53,7 +53,7 @@ pub enum Event {
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum PlugKind {
-    /// Shelly Gen2+/Plus/Pro (RPC API)
+    /// Shelly Gen2/3/4, Plus, Pro (RPC API)
     Shelly,
     /// Shelly Gen1
     Shelly1,

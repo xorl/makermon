@@ -16,9 +16,10 @@
 #   Actions → release → Run workflow. tauri-action creates the vX.Y.Z tag and a draft release.
 #
 # ffmpeg (RTSP/ONVIF cameras) is built from the pinned, checksum-verified source in scripts/ffmpeg.env and bundled
-# as a sidecar: Windows' cross-compiled on Linux (cheap minutes), the Mac's natively. Both are cached per version,
-# so they only rebuild when scripts/ffmpeg.env or the build script changes. The Windows binary is handed over as a
-# 1-day artifact (a few MB).
+# as a sidecar: Windows' cross-compiled on Linux (cheap minutes), the Mac's natively. Each is built only when its
+# cache key misses, i.e. when scripts/ffmpeg.env or the build script changed, and saved to the cache straight away,
+# so a later failure in the same run doesn't throw it away. The Windows job restores the Linux-built binary from
+# that cache directly (enableCrossOsArchive), so no artifact is uploaded.
 name: release
 
 on:
@@ -37,20 +38,24 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # Already cached for this ffmpeg version and build script? Then there's nothing to do (no download either).
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: src-tauri/binaries
           key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
+          enableCrossOsArchive: true
+          lookup-only: true
       - if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update && sudo apt-get install -y mingw-w64 nasm
           bash scripts/build-ffmpeg.sh x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
-          name: ffmpeg-windows
-          path: src-tauri/binaries/
-          retention-days: 1
+          path: src-tauri/binaries
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+          enableCrossOsArchive: true
 
   build:
     needs: ffmpeg-windows
@@ -109,19 +114,26 @@ jobs:
 
       # Bundled ffmpeg for RTSP/ONVIF cameras (see scripts/build-ffmpeg.sh).
       - if: runner.os == 'Windows'
-        uses: actions/download-artifact@v4
+        uses: actions/cache/restore@v4
         with:
-          name: ffmpeg-windows
           path: src-tauri/binaries
+          key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - if: runner.os == 'macOS'
         id: ffmpeg-mac
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: src-tauri/binaries
           key: ffmpeg-aarch64-apple-darwin-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
-      # Always run it: it skips itself when the cached binary matches scripts/ffmpeg.env.
+      # Runs even on a cache hit, where it sees the matching binary and exits at once.
       - if: runner.os == 'macOS'
         run: bash scripts/build-ffmpeg.sh aarch64-apple-darwin
+      - if: runner.os == 'macOS' && steps.ffmpeg-mac.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: src-tauri/binaries
+          key: ${{ steps.ffmpeg-mac.outputs.cache-primary-key }}
       - name: Check the ffmpeg sidecar is there
         shell: bash
         run: |

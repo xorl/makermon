@@ -47,7 +47,8 @@ esac
 read -ra extra <<< "${FFMPEG_EXTRA_CONFIGURE:-}"
 args+=("${extra[@]}")
 ./configure "${args[@]}"
-make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)" ffmpeg
+# Plain make: with everything else disabled it builds just ffmpeg (ffmpeg.exe when cross-compiling for Windows).
+make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
 mkdir -p "$(dirname "$out")"
 cp "ffmpeg$ext" "$out"
 case $target in

@@ -25,8 +25,9 @@ pub struct Found {
     port: Option<u16>,
 }
 
-pub async fn discover(http: &reqwest::Client) -> Result<Vec<Found>, String> {
-    let (bambu, klipper, cnc) = tokio::join!(bambu_ssdp(Duration::from_secs(8)), moonraker_scan(http), grbl_scan());
+/// `skip`: CNC controllers already added, left out of the telnet probe.
+pub async fn discover(http: &reqwest::Client, skip: &std::collections::HashSet<IpAddr>) -> Result<Vec<Found>, String> {
+    let (bambu, klipper, cnc) = tokio::join!(bambu_ssdp(Duration::from_secs(8)), moonraker_scan(http), grbl_scan(skip));
     let mut out = bambu.map_err(|e| format!("Bambu discovery (UDP 2021, is Bambu Studio holding it?): {e}"))?;
     out.extend(klipper);
     out.extend(cnc);
@@ -105,12 +106,11 @@ async fn moonraker_scan(http: &reqwest::Client) -> Vec<Found> {
 }
 
 /// GRBL-family controllers with a telnet bridge on port 23 (FluidNC, grblHAL, ESP3D).
-async fn grbl_scan() -> Vec<Found> {
+async fn grbl_scan(skip: &std::collections::HashSet<IpAddr>) -> Vec<Found> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Some(IpAddr::V4(me)) = local_ip() else { return vec![] };
     let [a, b, c, _] = me.octets();
-    let probes = (1..=254u8).map(|d| async move {
-        let ip = Ipv4Addr::new(a, b, c, d);
+    let probes = (1..=254u8).map(|d| Ipv4Addr::new(a, b, c, d)).filter(|ip| !skip.contains(&IpAddr::V4(*ip))).map(|ip| async move {
         let mut s = tokio::time::timeout(Duration::from_millis(800), tokio::net::TcpStream::connect((ip, 23))).await.ok()?.ok()?;
         s.write_all(b"?").await.ok()?;
         let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);

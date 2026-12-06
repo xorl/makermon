@@ -70,7 +70,7 @@ pub async fn stream(http: &reqwest::Client, cam: &Cam, pass: &str, live: bool, o
     match cam.kind {
         CamKind::Http => {
             let url = reqwest::Url::parse(&with_creds(cam.url.trim(), &cam.user, pass)).map_err(|e| e.to_string())?;
-            crate::printers::http_camera(http, url, on_frame).await
+            crate::printers::http_camera(http, url, crate::printers::FAST_SNAPSHOTS, on_frame).await
         }
         CamKind::Rtsp => rtsp(&with_creds(cam.url.trim(), &cam.user, pass), live, pass, on_frame).await,
         CamKind::Onvif => {

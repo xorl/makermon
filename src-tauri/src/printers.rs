@@ -1,6 +1,11 @@
 //! Printer protocols. Knows nothing about Tauri: each monitor reports through an `on` callback.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
 use rumqttc::{AsyncClient, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
 use rustls::{
@@ -301,8 +306,16 @@ fn moonraker_status(id: &str, name: &str, s: &Value) -> Status {
 /// ponytail: ~1 fps snapshot polling; parse the MJPEG stream_url instead if you want smooth video.
 /// `live`: prefer a full-frame-rate MJPEG stream; otherwise the snapshot_url (one-off thumbnails).
 /// Candidates are tried in order until one delivers a frame.
-pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option<&str>, live: bool, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option<&str>, live: bool, on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
     let (cam, web) = moonraker_webcam(http, url, api_key).await?;
+    let r = webcam_frames(http, &cam, &web, live, on_frame).await;
+    if r.is_err() {
+        forget_webcam(url); // look it up again next time: it may have moved or been reconfigured
+    }
+    r
+}
+
+async fn webcam_frames(http: &reqwest::Client, cam: &Value, web: &reqwest::Url, live: bool, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
     let url = |k: &str| cam[k].as_str().filter(|s| !s.is_empty()).and_then(|s| web.join(s).ok());
     let (stream, snap) = (url("stream_url"), url("snapshot_url"));
     let mut tries: Vec<reqwest::Url> = Vec::new();
@@ -321,7 +334,7 @@ pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option
     let mut last = "webcam has no snapshot or stream URL".to_string();
     for u in tries {
         let mut got = false;
-        match http_camera(http, u.clone(), |f| { got = true; on_frame(f) }).await {
+        match http_camera(http, u.clone(), FAST_SNAPSHOTS, |f| { got = true; on_frame(f) }).await {
             Err(e) if !got => last = format!("{e} ({u})"), // never produced a frame: try the next URL
             r => return r,
         }
@@ -329,10 +342,26 @@ pub async fn moonraker_camera(http: &reqwest::Client, url: &str, api_key: Option
     Err(last)
 }
 
+/// Where each printer's webcam is (Moonraker URL → webcam entry, web UI base, when looked up). Camera traffic
+/// (thumbnails every 20 s, live view, Discord photos, each WebRTC signaling message) goes straight to the camera
+/// service with this, instead of asking Moonraker's API first every time.
+static WEBCAMS: LazyLock<Mutex<HashMap<String, (Value, reqwest::Url, Instant)>>> = LazyLock::new(Default::default);
+/// Re-ask Moonraker this often anyway, in case the webcam settings changed.
+const WEBCAM_TTL: Duration = Duration::from_secs(600);
+
+pub fn forget_webcam(url: &str) {
+    WEBCAMS.lock().unwrap().remove(url.trim_end_matches('/'));
+}
+
 /// First enabled Fluidd webcam, plus the web UI base its relative URLs resolve against
-/// (port 80, not Moonraker's port).
+/// (port 80, not Moonraker's port). Cached; see WEBCAMS.
 async fn moonraker_webcam(http: &reqwest::Client, url: &str, api_key: Option<&str>) -> Result<(Value, reqwest::Url), String> {
     let base = url.trim_end_matches('/');
+    if let Some((cam, web, at)) = WEBCAMS.lock().unwrap().get(base) {
+        if at.elapsed() < WEBCAM_TTL {
+            return Ok((cam.clone(), web.clone()));
+        }
+    }
     let v = get_json(http, &format!("{base}/server/webcams/list"), api_key).await?;
     let cam = v["result"]["webcams"]
         .as_array()
@@ -343,6 +372,7 @@ async fn moonraker_webcam(http: &reqwest::Client, url: &str, api_key: Option<&st
         .ok_or("no webcam configured in Fluidd")?;
     let mut web = reqwest::Url::parse(base).map_err(|e| e.to_string())?;
     let _ = web.set_port(None);
+    WEBCAMS.lock().unwrap().insert(base.to_string(), (cam.clone(), web.clone(), Instant::now()));
     Ok((cam, web))
 }
 
@@ -352,15 +382,22 @@ pub async fn moonraker_webrtc(http: &reqwest::Client, url: &str, api_key: Option
     let (cam, web) = moonraker_webcam(http, url, api_key).await?;
     let stream = cam["stream_url"].as_str().filter(|s| s.contains("webrtc") || cam["service"].as_str().is_some_and(|v| v.contains("webrtc")));
     let target = web.join(stream.ok_or("webcam isn't WebRTC")?).map_err(|e| e.to_string())?;
-    let r = http.post(target).json(body).timeout(Duration::from_secs(10)).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
-    r.json().await.map_err(|e| e.to_string())
+    let r = http.post(target).json(body).timeout(Duration::from_secs(10)).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string());
+    if r.is_err() {
+        forget_webcam(url);
+    }
+    r?.json().await.map_err(|e| e.to_string())
 }
 
+/// Snapshot-only cameras on a printer or a regular IP camera: up to ~10 fps.
+pub const FAST_SNAPSHOTS: Duration = Duration::from_millis(100);
+/// A CNC's own camera is often an ESP32-CAM, or ESP3D's camera on the controller itself: at most 2 fps.
+pub const GENTLE_SNAPSHOTS: Duration = Duration::from_millis(500);
+
 /// Any HTTP camera: an MJPEG stream (multipart/x-mixed-replace) is read at its full frame rate;
-/// a plain JPEG URL is polled back to back, at most every SNAPSHOT_EVERY.
-pub async fn http_camera(http: &reqwest::Client, url: reqwest::Url, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
+/// a plain JPEG URL is polled back to back, at most once per `every`.
+pub async fn http_camera(http: &reqwest::Client, url: reqwest::Url, every: Duration, mut on_frame: impl FnMut(Vec<u8>) -> bool) -> Result<(), String> {
     const STALL: Duration = Duration::from_secs(10);
-    const SNAPSHOT_EVERY: Duration = Duration::from_millis(100); // ponytail: ~10 fps cap for snapshot-only cameras
     let timed_out = |_| "camera timed out".to_string();
     loop {
         let mut r = timeout(STALL, http.get(url.clone()).send()).await.map_err(timed_out)?
@@ -389,7 +426,7 @@ pub async fn http_camera(http: &reqwest::Client, url: reqwest::Url, mut on_frame
         if !on_frame(jpg.to_vec()) {
             return Ok(());
         }
-        sleep(SNAPSHOT_EVERY).await;
+        sleep(every).await;
     }
 }
 
@@ -412,7 +449,10 @@ pub(crate) fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// GRBL has no notion of a "job"; Run → Idle after this long counts as finished, shorter is a jog/MDI move.
 /// ponytail: calibration knob, tune if short jobs go unnoticed or long manual moves notify.
 const MIN_JOB: Duration = Duration::from_secs(30);
+/// Status query rate while something is happening (job running or paused, jogging, homing)…
 const POLL: Duration = Duration::from_millis(500);
+/// …and while the machine sits idle: these are ESP32 controllers busy with WiFi and motion, so don't chatter.
+const IDLE_POLL: Duration = Duration::from_secs(2);
 const SILENCE: Duration = Duration::from_secs(5);
 
 pub type Cmds = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
@@ -434,14 +474,14 @@ async fn grbl_tcp(host: &str, port: u16, m: &mut Grbl, cmds: &mut Cmds, on: &imp
     let tcp = timeout(Duration::from_secs(5), TcpStream::connect((host, port))).await.map_err(|_| io::Error::other("connect timed out"))??;
     let (r, mut w) = tcp.into_split();
     let mut r = BufReader::new(r);
-    let (mut buf, mut tick, mut heard) = (Vec::new(), interval(POLL), Instant::now());
+    let (mut buf, mut tick, mut heard, mut sent) = (Vec::new(), interval(POLL), Instant::now(), None);
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 if heard.elapsed() > SILENCE { return Err(io::Error::other("no status reply — is this a GRBL port?")) }
-                w.write_all(b"?").await?;
+                if m.poll_due(sent) { w.write_all(b"?").await?; sent = Some(Instant::now()); }
             }
-            Some(c) = cmds.recv() => w.write_all(&c).await?,
+            Some(c) = cmds.recv() => { w.write_all(&c).await?; sent = None; } // show the command's effect promptly
             n = r.read_until(b'\n', &mut buf) => { // cancel-safe: partial data stays in buf
                 if n? == 0 { return Err(io::Error::other("connection closed")) }
                 // lossy: telnet bridges may send non-UTF-8 negotiation bytes
@@ -455,14 +495,14 @@ async fn grbl_tcp(host: &str, port: u16, m: &mut Grbl, cmds: &mut Cmds, on: &imp
 async fn grbl_udp(host: &str, port: u16, m: &mut Grbl, cmds: &mut Cmds, on: &impl Fn(Status)) -> io::Result<std::convert::Infallible> {
     let s = UdpSocket::bind("0.0.0.0:0").await?;
     s.connect((host, port)).await?;
-    let (mut buf, mut tick, mut heard) = ([0u8; 1500], interval(POLL), Instant::now());
+    let (mut buf, mut tick, mut heard, mut sent) = ([0u8; 1500], interval(POLL), Instant::now(), None);
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 if heard.elapsed() > SILENCE { return Err(io::Error::other("no status reply — is this a GRBL port?")) }
-                s.send(b"?").await?;
+                if m.poll_due(sent) { s.send(b"?").await?; sent = Some(Instant::now()); }
             }
-            Some(c) = cmds.recv() => { s.send(&c).await?; }
+            Some(c) = cmds.recv() => { s.send(&c).await?; sent = None; }
             n = s.recv(&mut buf) => {
                 for line in String::from_utf8_lossy(&buf[..n?]).lines() {
                     if m.feed(line) { heard = Instant::now(); on(m.last.clone()) }
@@ -482,6 +522,13 @@ struct Grbl {
 }
 
 impl Grbl {
+    /// Time for the next `?`: every POLL while something's happening, every IDLE_POLL at rest.
+    fn poll_due(&self, sent: Option<Instant>) -> bool {
+        let rest = matches!(self.last.state.as_str(), "idle" | "done" | "cancelled" | "alarm" | "sleep");
+        let gap = if rest { IDLE_POLL } else { POLL };
+        sent.is_none_or(|t| t.elapsed() + Duration::from_millis(50) >= gap) // slack: the tick isn't exact
+    }
+
     /// Feed one line of GRBL output; true when it was a status report and `last` changed.
     fn feed(&mut self, line: &str) -> bool {
         let line = line.trim();
@@ -816,6 +863,54 @@ mod tests {
         assert_eq!(g.last.state, "alarm");
         assert!(g.last.error.as_deref().unwrap().starts_with("ALARM:1 Hard limit"));
         assert_eq!(transition("printing", "alarm"), Some("raised an alarm"));
+    }
+
+    #[tokio::test]
+    async fn webcam_lookup_is_cached() {
+        // A fake Moonraker that counts /server/webcams/list requests.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = r#"{"result":{"webcams":[{"enabled":true,"snapshot_url":"/webcam/?action=snapshot","stream_url":"/webcam/?action=stream"}]}}"#;
+                let _ = s.write_all(format!("HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let http = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}");
+        let (cam, web) = moonraker_webcam(&http, &url, None).await.unwrap();
+        assert_eq!(cam["snapshot_url"], "/webcam/?action=snapshot");
+        assert_eq!(web.port(), None); // camera URLs resolve against the web UI (port 80), not Moonraker's port
+        moonraker_webcam(&http, &format!("{url}/"), None).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "second lookup must come from the cache");
+        forget_webcam(&url);
+        moonraker_webcam(&http, &url, None).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "a forgotten webcam is looked up again");
+    }
+
+    #[test]
+    fn grbl_polls_gently_at_rest() {
+        let mut g = Grbl::default();
+        let just = Some(Instant::now());
+        let a_second_ago = Some(Instant::now() - Duration::from_secs(1));
+        assert!(g.poll_due(None)); // first query / right after a command: at once
+        assert!(g.poll_due(a_second_ago) && !g.poll_due(just)); // not seen yet: fast, to connect quickly
+        g.feed("<Idle|MPos:0,0,0|FS:0,0>");
+        assert!(!g.poll_due(a_second_ago)); // idle: every 2 s
+        assert!(g.poll_due(Some(Instant::now() - IDLE_POLL)));
+        g.feed("<Run|MPos:0,0,0|FS:500,0>");
+        assert!(g.poll_due(Some(Instant::now() - POLL))); // running: every 0.5 s
     }
 
     #[test]

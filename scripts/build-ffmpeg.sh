@@ -44,8 +44,9 @@ case $target in
   *) echo "unsupported target $target" >&2; exit 1 ;;
 esac
 # e.g. FFMPEG_EXTRA_CONFIGURE=--disable-x86asm when nasm isn't installed (slower decoding)
-read -ra extra <<< "${FFMPEG_EXTRA_CONFIGURE:-}"
-args+=("${extra[@]}")
+# (unquoted on purpose: split into words; safe with macOS's bash 3.2 when empty, unlike an empty array under set -u)
+# shellcheck disable=SC2206
+args+=(${FFMPEG_EXTRA_CONFIGURE:-})
 ./configure "${args[@]}"
 # Plain make: with everything else disabled it builds just ffmpeg (ffmpeg.exe when cross-compiling for Windows).
 make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"

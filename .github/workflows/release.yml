@@ -119,8 +119,16 @@ jobs:
         with:
           path: src-tauri/binaries
           key: ffmpeg-aarch64-apple-darwin-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
-      - if: runner.os == 'macOS' && steps.ffmpeg-mac.outputs.cache-hit != 'true'
+      # Always run it: it skips itself when the cached binary matches scripts/ffmpeg.env.
+      - if: runner.os == 'macOS'
         run: bash scripts/build-ffmpeg.sh aarch64-apple-darwin
+      - name: Check the ffmpeg sidecar is there
+        shell: bash
+        run: |
+          ls -la src-tauri/binaries || true
+          f=src-tauri/binaries/ffmpeg-$(rustc -vV | sed -n 's/^host: //p')
+          [[ $RUNNER_OS == Windows ]] && f=src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+          [[ -f $f ]] || { echo "::error::missing $f"; exit 1; }
 
       # Optional: sign the macOS app with your own (self-signed) certificate so it keeps one identity across releases:
       # Keychain "Always Allow" and the Local Network permission then survive updates. It does NOT skip Gatekeeper's

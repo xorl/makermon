@@ -229,3 +229,7 @@ MakerMon includes third-party software under other licenses (all of which allow 
 ## Contributing
 
 Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md). In short, sign off your commits (`git commit -s`) to confirm you have the right to submit them under the GPL.
+
+## Inspiration
+
+For my fiancée, Samantha. Without her, I wouldn't have done this.

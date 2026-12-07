@@ -1,6 +1,6 @@
 [package]
 name = "makermon"
-version = "0.3.0"
+version = "0.3.1"
 description = "Desktop monitor for Bambu Lab, Klipper/Moonraker and FluidNC/GRBL machines"
 authors = ["Ryan Lewon and the MakerMon contributors"]
 license = "GPL-3.0-or-later"

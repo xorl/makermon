@@ -22,6 +22,15 @@ python scripts/third-party-notices.py   # rewrites THIRD_PARTY_NOTICES.txt
 
 The **licenses** check on pull requests fails if a new dependency's license isn't one MakerMon can ship (see `ALLOWED` in that script), or if the notices file is out of date. Routine dependency bumps come as a weekly pull request from the **deps** workflow, so there's no need to send those.
 
+## Using AI coding agents
+
+AI-assisted contributions are welcome. Claude Code, Codex, Copilot, Cursor and similar tools read
+[AGENTS.md](AGENTS.md), which holds the project's rules (Claude Code reaches it through `CLAUDE.md`).
+
+You are the contributor, not the agent: read and understand the change before you open the pull request, sign
+off your commits yourself, and say in the pull request what you tested. An agent may add a `Co-Authored-By`
+trailer for itself.
+
 ## Getting started
 
 You need Node.js 20+ and Rust (stable).

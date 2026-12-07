@@ -1,8 +1,10 @@
 [package]
 name = "makermon"
-version = "0.2.0"
-description = "A Tauri App"
-authors = ["you"]
+version = "0.3.0"
+description = "Desktop monitor for Bambu Lab, Klipper/Moonraker and FluidNC/GRBL machines"
+authors = ["Ryan Lewon and the MakerMon contributors"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xorl/makermon"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

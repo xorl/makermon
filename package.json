@@ -1,7 +1,7 @@
 {
   "name": "makermon",
-  "version": "0.2.0",
-  "description": "",
+  "version": "0.3.0",
+  "description": "Desktop monitor for Bambu Lab, Klipper/Moonraker and FluidNC/GRBL machines",
   "type": "module",
   "scripts": {
     "dev": "vite dev",
@@ -14,7 +14,7 @@
     "ffmpeg": "bash scripts/build-ffmpeg.sh",
     "build:mac": "bash scripts/build-ffmpeg.sh aarch64-apple-darwin && APPLE_SIGNING_IDENTITY=\"${MAKERMON_SIGN_IDENTITY:-segv.net Maker Builder}\" CI=true tauri build --target aarch64-apple-darwin --config src-tauri/tauri.ffmpeg.conf.json"
   },
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "dependencies": {
     "@tauri-apps/api": "^2"
   },

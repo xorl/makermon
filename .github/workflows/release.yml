@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Already cached for this ffmpeg version and build script? Then there's nothing to do (no download either).
       - id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: src-tauri/binaries
           key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
@@ -51,7 +51,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y mingw-w64 nasm
           bash scripts/build-ffmpeg.sh x86_64-pc-windows-msvc
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: src-tauri/binaries
           key: ${{ steps.cache.outputs.cache-primary-key }}
@@ -72,9 +72,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45 # cap on billed minutes if something hangs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
           cache: npm
@@ -93,14 +93,14 @@ jobs:
           cache-on-failure: true
 
       - id: node-modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: node_modules
           key: node-modules-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
 
       # Tauri downloads WiX (.msi) and NSIS (setup .exe) plus the WebView2 bootstrapper on every cold Windows build.
       - if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~\AppData\Local\tauri
           key: tauri-tools-${{ runner.os }}-v1
@@ -114,7 +114,7 @@ jobs:
 
       # Bundled ffmpeg for RTSP/ONVIF cameras (see scripts/build-ffmpeg.sh).
       - if: runner.os == 'Windows'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: src-tauri/binaries
           key: ffmpeg-x86_64-pc-windows-msvc-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
@@ -122,7 +122,7 @@ jobs:
           fail-on-cache-miss: true
       - if: runner.os == 'macOS'
         id: ffmpeg-mac
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: src-tauri/binaries
           key: ffmpeg-aarch64-apple-darwin-${{ hashFiles('scripts/ffmpeg.env', 'scripts/build-ffmpeg.sh') }}
@@ -130,7 +130,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: bash scripts/build-ffmpeg.sh aarch64-apple-darwin
       - if: runner.os == 'macOS' && steps.ffmpeg-mac.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: src-tauri/binaries
           key: ${{ steps.ffmpeg-mac.outputs.cache-primary-key }}
@@ -166,7 +166,7 @@ jobs:
           rm "$p12"
           echo "APPLE_SIGNING_IDENTITY=${IDENTITY:-segv.net Maker Builder}" >> "$GITHUB_ENV"
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

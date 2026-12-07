@@ -357,7 +357,8 @@ fn save_shop(app: &AppHandle) -> Result<(), String> {
     write_atomic(&shop_path(app)?, json.as_bytes())
 }
 /// Write to a temp file, flush it to disk, then rename over the old one, so a power cut mid-save leaves
-/// either the old file or the new one, never half of each (a corrupt shop.json would stop the app starting).
+/// either the old file or the new one, never half of each (a corrupt devices.json or shop.json would stop
+/// the app starting). Every JSON file the app keeps is saved this way.
 fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -377,9 +378,7 @@ fn save_jobs(app: &AppHandle) {
     }
 }
 fn write_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
-    let path = settings_path(app)?;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(path, serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
+    write_atomic(&settings_path(app)?, serde_json::to_string_pretty(s).unwrap().as_bytes())
 }
 fn projects_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("projects.json"))
@@ -401,10 +400,8 @@ fn history_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("history.jsonl"))
 }
 fn save(app: &AppHandle) -> Result<(), String> {
-    let path = devices_path(app)?;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(&*app.state::<Mon>().devices.lock().unwrap()).unwrap();
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    write_atomic(&devices_path(app)?, json.as_bytes())
 }
 
 // ---------- monitoring + notifications ----------
@@ -1546,5 +1543,16 @@ mod tests {
         assert_eq!(parts.concat(), s);
         assert!(parts.iter().all(|p| p.encode_utf16().count() <= super::CHUNK));
         assert_eq!(super::chunks(""), [""]);
+    }
+
+    #[test]
+    fn atomic_write_replaces_whole_file() {
+        let dir = std::env::temp_dir().join(format!("makermon-atomic-{}", std::process::id()));
+        let path = dir.join("sub").join("devices.json");
+        super::write_atomic(&path, b"[1,2,3]").unwrap(); // creates the folder
+        super::write_atomic(&path, b"[]").unwrap(); // a shorter file leaves no tail of the old one
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+        assert!(!path.with_extension("tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

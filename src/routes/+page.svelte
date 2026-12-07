@@ -17,7 +17,7 @@
     pos?: string; feed?: number; spindle?: number;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
-  type Form = { kind: Kind | 'fluidnc' | ''; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
+  type Form = { kind: Kind | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
     ['vesper', 'Vesper'], ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
@@ -459,6 +459,15 @@
 
   // ---------- devices ----------
 
+  // Default port per CNC preset. Genmitsu's ESP32 Wi-Fi controller takes GRBL over TCP on 10086, not telnet's 23.
+  const cncPort: Partial<Record<Form['kind'], number>> = { fluidnc: 23, grbl: 23, genmitsu: 10086 };
+  const isCnc = (k: Form['kind']) => k in cncPort;
+  /** Change the type; a CNC port still on another preset's default follows the new one, a typed-in port stays. */
+  function setKind(k: Form['kind']) {
+    if (cncPort[k] && Object.values(cncPort).includes(form.port)) form.port = cncPort[k];
+    form.kind = k;
+  }
+
   // No type preselected when adding by hand: a preset Bambu type had people adding a CNC asked for a LAN access code.
   function blankForm(f?: Found): Form {
     return { kind: f?.kind ?? '', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
@@ -477,8 +486,8 @@
     if (!f.kind) return;
     const device =
       f.kind === 'bambu' ? { kind: 'bambu', id: '', name: f.name || 'P1S', host: f.host.trim(), serial: f.serial.trim() }
-      : f.kind === 'grbl' || f.kind === 'fluidnc'
-        ? { kind: 'grbl', id: '', name: f.name || (f.kind === 'fluidnc' ? 'FluidNC' : 'CNC'), host: f.host.trim(), port: Number(f.port),
+      : isCnc(f.kind)
+        ? { kind: 'grbl', id: '', name: f.name || (f.kind === 'fluidnc' ? 'FluidNC' : f.kind === 'genmitsu' ? 'Genmitsu' : 'CNC'), host: f.host.trim(), port: Number(f.port),
             udp: f.kind === 'grbl' && f.udp, camera_url: f.camera_url.trim() || null, fluidnc: f.kind === 'fluidnc' }
       : { kind: 'moonraker', id: '', name: f.name || 'Klipper', url: f.url.trim() };
     try {
@@ -1165,7 +1174,7 @@
             {:else}
             <form onsubmit={(e) => { e.preventDefault(); save(); }}>
         <label>machine type
-          <select bind:value={form.kind} required>
+          <select bind:value={() => form.kind, setKind} required>
             <option value="" disabled>choose…</option>
             <optgroup label="3D printers">
               <option value="bambu">Bambu Lab (LAN mode)</option>
@@ -1173,23 +1182,26 @@
             </optgroup>
             <optgroup label="CNC">
               <option value="fluidnc">FluidNC (WiFi / Ethernet)</option>
+              <option value="genmitsu">Genmitsu ESP32 Wi-Fi (GRBL, port 10086)</option>
               <option value="grbl">GRBL 1.1 (grblHAL, ESP3D, other network bridges)</option>
             </optgroup>
           </select>
         </label>
         {#if form.kind}
-          <label>name <input bind:value={form.name} placeholder={form.kind === 'fluidnc' || form.kind === 'grbl' ? 'workshop-router' : 'workshop-p1s'} /></label>
+          <label>name <input bind:value={form.name} placeholder={isCnc(form.kind) ? 'workshop-router' : 'workshop-p1s'} /></label>
         {/if}
         {#if form.kind === 'bambu'}
           <label>ip <input bind:value={form.host} placeholder="192.168.1.50" required /></label>
           <label>serial <input bind:value={form.serial} required /></label>
           <label>lan access code <input type="password" bind:value={form.secret} required autocomplete="off" /></label>
           <p class="dim">printer: Settings → Network → LAN Only / access code</p>
-        {:else if form.kind === 'grbl' || form.kind === 'fluidnc'}
+        {:else if isCnc(form.kind)}
           <label>host <input bind:value={form.host} placeholder={form.kind === 'fluidnc' ? 'fluidnc.local or 192.168.1.70' : '192.168.1.70'} required /></label>
           <label>port <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
           {#if form.kind === 'fluidnc'}
             <p class="dim">FluidNC's telnet port (23). Jobs run from its SD card or flash show the file, progress and time left; jobs streamed from gSender are watched too.</p>
+          {:else if form.kind === 'genmitsu'}
+            <p class="dim">The controller's IP from its Wi-Fi setup. GRBL over TCP on 10086 (port 23 refuses it).</p>
           {:else}
           <label>transport
             <select bind:value={form.udp}>

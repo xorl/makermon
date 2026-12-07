@@ -27,6 +27,8 @@ cd src-tauri && cargo test
 
 CNC machines are always added by hand: **scan network** never connects to them. They're ESP32 controllers, and a probe opening a second telnet connection could take the one slot an ESP3D bridge allows and knock gSender off mid-job.
 
+The config page lists each machine with its address and port. **[ edit ]** changes its name, address, port or access code in place, for example moving a CNC from port 23 to 10086. A CNC can also switch between FluidNC, Genmitsu and GRBL. The machine keeps its job history, run hours, maintenance, macros, plugs and extra camera. A printer's type can't change: remove it and add it again.
+
 Every machine can also have one **extra camera**, see [Extra camera](#extra-camera).
 
 ## Progress alerts

@@ -474,11 +474,21 @@
   }
 
   // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
-  let adding = $state<'new' | 'known' | null>(null);
+  // 'edit' = changing a machine already added (config page); it keeps its id, history and workshop settings.
+  let adding = $state<'new' | 'known' | 'edit' | null>(null);
+  let editId = '';
   const keyOf = (x: { serial?: string | null; url?: string | null; host?: string; port?: number }) =>
     x.serial ?? x.url ?? (x.port ? `${x.host}:${x.port}` : undefined);
   const isKnown = (f: Found) => devices.some((d) => keyOf(d) === keyOf(f));
   function openAdd(f?: Found) { form = blankForm(f); adding = f && isKnown(f) ? 'known' : 'new'; }
+  function openEdit(d: Device) {
+    const kind: Form['kind'] = d.kind !== 'grbl' ? d.kind : d.fluidnc ? 'fluidnc' : d.port === cncPort.genmitsu && !d.udp ? 'genmitsu' : 'grbl';
+    form = { kind, name: d.name, host: d.host ?? '', serial: d.serial ?? '', url: d.url ?? '', secret: '', port: d.port ?? 23, udp: !!d.udp, camera_url: d.camera_url ?? '' };
+    editId = d.id;
+    adding = 'edit';
+  }
+  /** Editing can move a CNC between FluidNC / Genmitsu / GRBL (the same machine kind underneath), not change printer type. */
+  const locked = (k: Form['kind']) => adding === 'edit' && (isCnc(form.kind) ? !isCnc(k) : k !== form.kind);
   function modal(d: HTMLDialogElement) { d.showModal(); } // native modal: Esc closes, focus is trapped
 
   async function save() {
@@ -491,10 +501,16 @@
             udp: f.kind === 'grbl' && f.udp, camera_url: f.camera_url.trim() || null, fluidnc: f.kind === 'fluidnc' }
       : { kind: 'moonraker', id: '', name: f.name || 'Klipper', url: f.url.trim() };
     try {
-      devices.push(await invoke<Device>('add_device', { device, secret: f.secret || null }));
+      if (adding === 'edit') {
+        const d = await invoke<Device>('update_device', { device: { ...device, id: editId }, secret: f.secret || null });
+        devices = devices.map((x) => (x.id === d.id ? d : x));
+        msg = `saved ${d.name}: ${where(d)}`;
+      } else {
+        devices.push(await invoke<Device>('add_device', { device, secret: f.secret || null }));
+        msg = `added ${device.name}`;
+      }
       form = blankForm();
       adding = null;
-      msg = `added ${device.name}`;
     } catch (e) { fail(e); }
   }
 
@@ -1133,9 +1149,12 @@
         {#each devices as d (d.id)}
           <div class="row">
             <span><span class="tag">{kindOf(d)}</span> {d.name} <span class="dim">{where(d)}</span></span>
-            <button class="danger" onclick={() => remove(d)} onblur={() => (confirming = null)}>
-              {confirming === d.id ? '[ confirm rm ]' : '[ rm ]'}
-            </button>
+            <span>
+              <button onclick={() => openEdit(d)}>[ edit ]</button>
+              <button class="danger" onclick={() => remove(d)} onblur={() => (confirming = null)}>
+                {confirming === d.id ? '[ confirm rm ]' : '[ rm ]'}
+              </button>
+            </span>
           </div>
         {:else}
           <p class="dim">none yet: scan the network below, or add one by hand.</p>
@@ -1166,7 +1185,7 @@
         <dialog class="panel popup" use:modal onclose={() => (adding = null)} onclick={(e) => e.target === e.currentTarget && (adding = null)}>
           <div>
             <div class="title">
-              <h2>// {adding === 'known' ? form.name : 'add device'}</h2>
+              <h2>// {adding === 'known' ? form.name : adding === 'edit' ? `edit ${form.name}` : 'add device'}</h2>
               <button class="x" aria-label="close" onclick={() => (adding = null)}>✕</button>
             </div>
             {#if adding === 'known'}
@@ -1177,13 +1196,13 @@
           <select bind:value={() => form.kind, setKind} required>
             <option value="" disabled>choose…</option>
             <optgroup label="3D printers">
-              <option value="bambu">Bambu Lab (LAN mode)</option>
-              <option value="moonraker">Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
+              <option value="bambu" disabled={locked('bambu')}>Bambu Lab (LAN mode)</option>
+              <option value="moonraker" disabled={locked('moonraker')}>Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
             </optgroup>
             <optgroup label="CNC">
-              <option value="fluidnc">FluidNC (WiFi / Ethernet)</option>
-              <option value="genmitsu">Genmitsu ESP32 Wi-Fi (GRBL, port 10086)</option>
-              <option value="grbl">GRBL 1.1 (grblHAL, ESP3D, other network bridges)</option>
+              <option value="fluidnc" disabled={locked('fluidnc')}>FluidNC (WiFi / Ethernet)</option>
+              <option value="genmitsu" disabled={locked('genmitsu')}>Genmitsu ESP32 Wi-Fi (GRBL, port 10086)</option>
+              <option value="grbl" disabled={locked('grbl')}>GRBL 1.1 (grblHAL, ESP3D, other network bridges)</option>
             </optgroup>
           </select>
         </label>
@@ -1193,7 +1212,7 @@
         {#if form.kind === 'bambu'}
           <label>ip <input bind:value={form.host} placeholder="192.168.1.50" required /></label>
           <label>serial <input bind:value={form.serial} required /></label>
-          <label>lan access code <input type="password" bind:value={form.secret} required autocomplete="off" /></label>
+          <label>lan access code <input type="password" bind:value={form.secret} required={adding !== 'edit'} placeholder={adding === 'edit' ? 'unchanged' : ''} autocomplete="off" /></label>
           <p class="dim">printer: Settings → Network → LAN Only / access code</p>
         {:else if isCnc(form.kind)}
           <label>host <input bind:value={form.host} placeholder={form.kind === 'fluidnc' ? 'fluidnc.local or 192.168.1.70' : '192.168.1.70'} required /></label>
@@ -1216,9 +1235,9 @@
           <p class="dim">status queries only, so it can watch a job gSender is running if the bridge allows a 2nd client.</p>
         {:else if form.kind === 'moonraker'}
           <label>moonraker url <input bind:value={form.url} placeholder="http://192.168.1.60:7125" required /></label>
-          <label>api key <span class="dim">(optional)</span> <input type="password" bind:value={form.secret} autocomplete="off" /></label>
+          <label>api key <span class="dim">(optional)</span> <input type="password" bind:value={form.secret} placeholder={adding === 'edit' ? 'unchanged' : ''} autocomplete="off" /></label>
         {/if}
-        <div class="row"><button type="button" onclick={() => (adding = null)}>[ cancel ]</button><button type="submit" disabled={!form.kind}>[ add ]</button></div>
+        <div class="row"><button type="button" onclick={() => (adding = null)}>[ cancel ]</button><button type="submit" disabled={!form.kind}>{adding === 'edit' ? '[ save ]' : '[ add ]'}</button></div>
             </form>
             {/if}
           </div>

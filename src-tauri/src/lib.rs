@@ -898,38 +898,82 @@ fn statuses(mon: State<Mon>) -> Vec<Status> {
     mon.statuses.lock().unwrap().values().cloned().collect()
 }
 
-#[tauri::command]
-fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Result<Device, String> {
-    let new_id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-    match &mut device {
-        Device::Bambu { id, host, serial, .. } => {
-            if host.trim().is_empty() || serial.trim().is_empty() || secret.as_deref().unwrap_or("").is_empty() {
+/// Checks and tidies a machine's connection fields before it is added or changed.
+/// `has_secret`: a Bambu access code was given now or is already stored.
+fn check_device(device: &mut Device, has_secret: bool) -> Result<(), String> {
+    match device {
+        Device::Bambu { host, serial, .. } => {
+            (*host, *serial) = (host.trim().to_string(), serial.trim().to_string());
+            if host.is_empty() || serial.is_empty() || !has_secret {
                 return Err("Bambu printers need an IP, serial number and LAN access code".into());
             }
-            *id = new_id.clone();
         }
-        Device::Moonraker { id, url, .. } => {
+        Device::Moonraker { url, .. } => {
+            *url = url.trim().to_string();
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err("URL must start with http:// (e.g. http://192.168.1.60:7125)".into());
             }
-            *id = new_id.clone();
         }
-        Device::Grbl { id, host, port, camera_url, .. } => {
-            if host.trim().is_empty() || *port == 0 {
+        Device::Grbl { host, port, camera_url, .. } => {
+            *host = host.trim().to_string();
+            if host.is_empty() || *port == 0 {
                 return Err("GRBL / FluidNC machines need a host and port (telnet is usually 23)".into());
             }
-            *camera_url = camera_url.take().filter(|u| !u.trim().is_empty());
+            *camera_url = camera_url.take().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
             if let Some(u) = camera_url {
                 reqwest::Url::parse(u).map_err(|_| "Camera URL must be a full http:// snapshot URL")?;
             }
-            *id = new_id.clone();
         }
     }
     if let Some(c) = device.cam() {
         cams::validate(c)?;
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Result<Device, String> {
+    let secret = secret.filter(|s| !s.is_empty());
+    check_device(&mut device, secret.is_some())?;
+    let new_id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    match &mut device {
+        Device::Bambu { id, .. } | Device::Moonraker { id, .. } | Device::Grbl { id, .. } => *id = new_id.clone(),
+    }
     set_secret(&device_key(&new_id), secret.as_deref())?;
     app.state::<Mon>().devices.lock().unwrap().push(device.clone());
+    save(&app)?;
+    start(&app, device.clone());
+    tray::refresh(&app);
+    Ok(device)
+}
+
+/// Change a machine's name and connection (host, port, URL…) in place. It keeps its id, so its job history,
+/// run hours, maintenance, macros, plugs and extra camera stay with it. `secret`: empty or None keeps the stored one.
+#[tauri::command]
+fn update_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Result<Device, String> {
+    let secret = secret.filter(|s| !s.is_empty());
+    let id = device.id().to_string();
+    let mon = app.state::<Mon>();
+    let old = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
+    if std::mem::discriminant(&old) != std::mem::discriminant(&device) {
+        return Err("A machine's type can't be changed: remove it and add it again".into());
+    }
+    *device.cam_mut() = old.cam().cloned(); // the extra camera is edited on the machine's page
+    check_device(&mut device, secret.is_some() || get_secret(&device_key(&id)).is_some())?;
+    // Stop the old connection (and a camera feed that used the old address) before the new one starts.
+    for map in [&mon.tasks, &mon.cams] {
+        if let Some(t) = map.lock().unwrap().remove(&id) {
+            t.abort();
+        }
+    }
+    mon.cam_failed.lock().unwrap().remove(&id);
+    mon.ctl.lock().unwrap().remove(&id);
+    if let Some(s) = &secret {
+        set_secret(&device_key(&id), Some(s))?;
+    }
+    if let Some(d) = mon.devices.lock().unwrap().iter_mut().find(|d| d.id() == id) {
+        *d = device.clone();
+    }
     save(&app)?;
     start(&app, device.clone());
     tray::refresh(&app);
@@ -1498,7 +1542,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            list_devices, statuses, add_device, remove_device, discover,
+            list_devices, statuses, add_device, update_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, test_notify, notifier_kinds, notify_errors, save_notifier, remove_notifier, test_notifier,
             get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history,
             set_camera, find_cameras, ffmpeg_available, projects, save_project, remove_project, sheet_script, link_sheet
@@ -1522,6 +1566,29 @@ mod tests {
         assert!(super::newer("v1.0.0", "0.10.0"));
         assert!(!super::newer("v0.1.0", "0.1.0"));
         assert!(!super::newer("v0.1.0-beta", "0.1.0"));
+    }
+
+    #[test]
+    fn device_checks() {
+        use super::{check_device, Device};
+        let cnc = |host: &str, port, camera_url: Option<&str>| Device::Grbl {
+            id: "c".into(), name: "3030".into(), host: host.into(), port, udp: false,
+            camera_url: camera_url.map(Into::into), fluidnc: false, cam: None,
+        };
+        let mut d = cnc(" 10.1.0.217 ", 10086, Some("  "));
+        assert!(check_device(&mut d, false).is_ok());
+        assert!(matches!(&d, Device::Grbl { host, port: 10086, camera_url: None, .. } if host == "10.1.0.217"));
+        assert!(check_device(&mut cnc("10.1.0.217", 0, None), false).is_err());
+        assert!(check_device(&mut cnc("  ", 23, None), false).is_err());
+        assert!(check_device(&mut cnc("h", 23, Some("not a url")), false).is_err());
+        let bambu = || Device::Bambu { id: "b".into(), name: "P1S".into(), host: "10.1.0.8".into(), serial: "01S00A".into(), cam: None };
+        assert!(check_device(&mut bambu(), false).is_err()); // no access code given or stored
+        assert!(check_device(&mut bambu(), true).is_ok());
+        let mut k = Device::Moonraker { id: "k".into(), name: "U1".into(), url: " http://10.1.0.9:7125 ".into(), cam: None };
+        assert!(check_device(&mut k, false).is_ok());
+        assert!(matches!(&k, Device::Moonraker { url, .. } if url == "http://10.1.0.9:7125"));
+        let mut bad = Device::Moonraker { id: "k".into(), name: "U1".into(), url: "10.1.0.9".into(), cam: None };
+        assert!(check_device(&mut bad, false).is_err());
     }
 
     #[test]

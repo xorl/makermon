@@ -48,12 +48,18 @@
   let findingCams = $state(false);
   let ffmpegOk = $state(true);
   let confirming = $state<string | null>(null);
-  let discordSet = $state(false);
-  let discordUrl = $state('');
+  // Notification services (notifiers.rs): the backend describes each kind's fields; forms are built from them.
+  type NField = { key: string; label: string; input: 'text' | 'secret' | 'url' | 'select'; required: boolean; placeholder: string; default: string; options: [string, string][] };
+  type NKind = { id: string; label: string; fields: NField[]; photo: boolean; help: string };
+  type Notifier = { id: string; kind: string; name: string; enabled: boolean; events: Events; config: Record<string, string> };
+  let nKinds = $state<NKind[]>([]);
+  let nErrors = $state<Record<string, string>>({});
+  let nForm = $state<{ id: string; kind: string; name: string; values: Record<string, string> } | null>(null); // id '' = adding
+  let nAdd = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
-  type DiscordEvents = { finished: boolean; progress: boolean; failed: boolean; cancelled: boolean; paused: boolean; alarm: boolean; stuck: boolean; bed_cool: boolean; maintenance: boolean; plug: boolean };
-  type Settings = { notify: boolean; discord: boolean; discord_events: DiscordEvents; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, discord: true, discord_events: { finished: true, progress: true, failed: true, cancelled: true, paused: true, alarm: true, stuck: true, bed_cool: true, maintenance: true, plug: true }, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
+  type Events = { finished: boolean; progress: boolean; failed: boolean; cancelled: boolean; paused: boolean; alarm: boolean; stuck: boolean; bed_cool: boolean; maintenance: boolean; plug: boolean };
+  type Settings = { notify: boolean; notifiers: Notifier[]; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, notifiers: [], tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -117,7 +123,8 @@
     invoke<Status[]>('statuses').then((s) => s.forEach((x) => (status[x.id] = x)));
     loadShops();
     invoke<typeof update>('update_info').then((u) => (update = u));
-    invoke<boolean>('discord_configured').then((v) => (discordSet = v));
+    invoke<NKind[]>('notifier_kinds').then((k) => (nKinds = k));
+    invoke<Record<string, string>>('notify_errors').then((e) => (nErrors = e));
     invoke<Projects>('projects').then((v) => (pv = v)).catch(fail);
     invoke<boolean>('ffmpeg_available').then((v) => (ffmpegOk = v));
     invoke<Settings>('get_settings').then((s) => {
@@ -132,6 +139,7 @@
       listen<{ version: string; current: string }>('update', (e) => (update = e.payload)),
       listen<Job>('job', (e) => (jobs = [...jobs, e.payload])),
       listen<Projects>('projects', (e) => (pv = e.payload)),
+      listen<Record<string, string>>('notify_errors', (e) => (nErrors = e.payload)),
       listen<Status>('status', (e) => (status[e.payload.id] = e.payload)),
       listen<{ id: string; error: string; attempt: number; of: number; wait: number }>('camera_retry', (e) => {
         const { id, error, attempt, of, wait } = e.payload;
@@ -502,12 +510,38 @@
     scanning = false;
   }
 
-  async function saveDiscord(url: string | null) {
+  // ---------- notification services ----------
+
+  const kindOfN = (id: string) => nKinds.find((k) => k.id === id);
+  function openNotifier(kind: string, n?: Notifier) {
+    nForm = { id: n?.id ?? '', kind, name: n?.name ?? '', values: { ...(n?.config ?? {}) } };
+  }
+  /** Add or update. `values` = the form's fields (omit to keep the config); secret boxes left empty keep what's stored. */
+  async function saveNotifier(n: Notifier, values?: Record<string, string>) {
+    const config: Record<string, string> = {}, secrets: Record<string, string> = {};
+    for (const f of values ? kindOfN(n.kind)?.fields ?? [] : []) {
+      const v = (values![f.key] ?? '').trim();
+      if (f.input === 'secret') secrets[f.key] = v; else if (v) config[f.key] = v;
+    }
     try {
-      await invoke('set_discord', { url });
-      discordSet = !!url; discordUrl = '';
-      msg = url ? 'discord webhook stored in system keychain' : 'discord webhook removed';
-    } catch (e) { fail(e); }
+      cfg.notifiers = await invoke<Notifier[]>('save_notifier', { notifier: { ...n, config: values ? config : n.config }, secrets });
+      return true;
+    } catch (e) { fail(e); return false; }
+  }
+  async function submitNotifier() {
+    if (!nForm) return;
+    const f = nForm;
+    const base: Notifier = cfg.notifiers.find((x) => x.id === f.id) ?? { id: '', kind: f.kind, name: '', enabled: true, events: { finished: true, progress: true, failed: true, cancelled: true, paused: true, alarm: true, stuck: true, bed_cool: true, maintenance: true, plug: true }, config: {} };
+    if (await saveNotifier({ ...base, name: f.name.trim() }, f.values)) {
+      msg = `${f.name.trim() || kindOfN(f.kind)?.label} saved; secrets are in the system keychain`;
+      nForm = null; nAdd = '';
+    }
+  }
+  async function removeNotifier(id: string) {
+    try { cfg.notifiers = await invoke<Notifier[]>('remove_notifier', { id }); nForm = null; } catch (e) { fail(e); }
+  }
+  async function testNotifier(n: Notifier) {
+    try { await invoke('test_notifier', { id: n.id }); msg = `test sent to ${n.name}`; } catch (e) { fail(e); }
   }
 
   async function saveSettings(patch: Partial<Settings>) {
@@ -519,8 +553,8 @@
     } catch (e) { fail(e); }
   }
   const setMilestones = (milestones: number[]) => saveSettings({ milestones });
-  // Discord switches: [key, label, posts a photo, why it can't fire right now].
-  const discordEvents = $derived<[keyof DiscordEvents, string, boolean, string | null][]>([
+  // Per-service switches: [key, label, posts a photo, why it can't fire right now].
+  const eventList = $derived<[keyof Events, string, boolean, string | null][]>([
     ['finished', 'job finished', true, cfg.milestones.includes(100) ? null : 'finish alert is off in notifications'],
     ['progress', 'progress marks', false, cfg.milestones.some((m) => m < 100) ? null : 'no marks set in notifications'],
     ['failed', 'job failed', true, null],
@@ -713,7 +747,7 @@
               {/if}
               <label>username <input bind:value={camForm.user} autocomplete="off" placeholder="admin" /></label>
               <label>password <input type="password" bind:value={camForm.password} autocomplete="off" placeholder={d.cam ? '(unchanged)' : ''} /></label>
-              {#if builtin(d)}<label><input type="checkbox" bind:checked={camForm.photos} /> use for thumbnails and Discord photos</label>{/if}
+              {#if builtin(d)}<label><input type="checkbox" bind:checked={camForm.photos} /> use for thumbnails and alert photos</label>{/if}
               <p class="dim">
                 {camForm.kind === 'rtsp' ? 'tip: use the camera\'s substream (lower resolution) for a lighter live view.' : camForm.kind === 'onvif' ? 'MakerMon asks the camera for its stream and snapshot addresses. The password is kept in the system keychain.' : 'any URL that returns a JPEG, or an MJPEG stream.'}
               </p>
@@ -721,8 +755,8 @@
             </form>
           {:else if d.cam}
             <p><span class="tag">{d.cam.kind.toUpperCase()}</span> {d.cam.url}{#if d.cam.user} <span class="dim">as {d.cam.user}</span>{/if}</p>
-            {#if !builtin(d)}<p class="dim">shown above as this machine's camera, and used for thumbnails and Discord photos.</p>
-            {:else}<label><input type="checkbox" checked={d.cam.photos} onchange={() => saveCam(d, { ...d.cam!, photos: !d.cam!.photos })} /> use for thumbnails and Discord photos</label>{/if}
+            {#if !builtin(d)}<p class="dim">shown above as this machine's camera, and used for thumbnails and alert photos.</p>
+            {:else}<label><input type="checkbox" checked={d.cam.photos} onchange={() => saveCam(d, { ...d.cam!, photos: !d.cam!.photos })} /> use for thumbnails and alert photos</label>{/if}
             {#if d.cam.kind !== 'http' && !ffmpegOk}<p class="warn">this build has no ffmpeg, so RTSP video won't play{d.cam.kind === 'onvif' ? ' (ONVIF snapshots still work)' : ''}.</p>{/if}
             <div class="row">
               <button onclick={() => editCam(d)}>[ edit ]</button>
@@ -1206,33 +1240,54 @@
             min <span class="dim">(clog, frozen host; progress, layer and CNC position all count as movement)</span>
           </label>
         </div>
-        <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button> <span class="dim">(desktop, and discord when it's on)</span></div>
+        <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button> <span class="dim">(desktop, and every service that's on)</span></div>
       </section>
 
+      {#each cfg.notifiers as n (n.id)}
+        {@const k = kindOfN(n.kind)}
+        <section class="panel">
+          <div class="title">
+            <h2>// {n.name}</h2>
+            {#if k && k.label !== n.name}<span class="dim">{k.label}</span>{/if}
+          </div>
+          {#if nForm?.id === n.id}
+            {@render notifierForm()}
+          {:else}
+            <div class="row">
+              <label><input type="checkbox" checked={n.enabled} disabled={!cfg.notify} onchange={() => saveNotifier({ ...n, enabled: !n.enabled })} /> send alerts here {#if !cfg.notify}<span class="dim">(notifications disabled)</span>{/if}</label>
+              <span class="btns">
+                <button onclick={() => testNotifier(n)}>[ test ]</button>
+                <button onclick={() => openNotifier(n.kind, n)}>[ edit ]</button>
+                <button class="danger" onblur={() => (confirming = null)} onclick={() => confirmThen('n' + n.id, () => removeNotifier(n.id))}>{confirming === 'n' + n.id ? '[ confirm rm ]' : '[ rm ]'}</button>
+              </span>
+            </div>
+            {#if nErrors[n.id]}<p class="warn">last send failed: {nErrors[n.id]}</p>{/if}
+            <div class="events">
+              {#each eventList as [key, label, photo, note] (key)}
+                <label>
+                  <input type="checkbox" checked={n.events[key]} disabled={!cfg.notify || !n.enabled} onchange={() => saveNotifier({ ...n, events: { ...n.events, [key]: !n.events[key] } })} />
+                  {label}{#if photo && k?.photo} <span class="dim">+ photo</span>{/if}
+                  {#if note}<span class="dim">({note})</span>{/if}
+                </label>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      {/each}
+
       <section class="panel">
-        <h2>// discord</h2>
-        <p class="dim">optional: post alerts to a Discord channel too. The webhook URL is kept in the system keychain.</p>
-        {#if discordSet}
-          <div class="row">
-            <label><input type="checkbox" checked={cfg.discord} disabled={!cfg.notify} onchange={() => saveSettings({ discord: !cfg.discord })} /> post alerts to discord {#if !cfg.notify}<span class="dim">(notifications disabled)</span>{/if}</label>
-            <button class="danger" onclick={() => saveDiscord(null)}>[ rm webhook ]</button>
-          </div>
-          <h3>send to discord</h3>
-          <p class="dim">"+ photo" alerts carry a camera photo when the camera answers within 10 s. Desktop alerts aren't affected by these.</p>
-          <div class="events">
-            {#each discordEvents as [key, label, photo, note] (key)}
-              <label>
-                <input type="checkbox" checked={cfg.discord_events[key]} disabled={!cfg.notify || !cfg.discord} onchange={() => saveSettings({ discord_events: { ...cfg.discord_events, [key]: !cfg.discord_events[key] } })} />
-                {label}{#if photo} <span class="dim">+ photo</span>{/if}
-                {#if note}<span class="dim">({note})</span>{/if}
-              </label>
-            {/each}
-          </div>
+        <h2>// add notification service</h2>
+        <p class="dim">send alerts to your phone or chat as well as the desktop. Add as many as you like, even several of one kind, each with its own alerts. Tokens and webhook URLs are kept in the system keychain.</p>
+        {#if nForm?.id === ''}
+          {@render notifierForm()}
         {:else}
-          <form class="row" onsubmit={(e) => { e.preventDefault(); saveDiscord(discordUrl.trim()); }}>
-            <input type="password" bind:value={discordUrl} placeholder="https://discord.com/api/webhooks/…" aria-label="Discord webhook URL" autocomplete="off" />
-            <button type="submit" disabled={!discordUrl.trim()}>[ save ]</button>
-          </form>
+          <div class="row">
+            <select bind:value={nAdd} aria-label="Service">
+              <option value="" disabled>pick a service…</option>
+              {#each nKinds as k (k.id)}<option value={k.id}>{k.label}</option>{/each}
+            </select>
+            <button disabled={!nAdd} onclick={() => openNotifier(nAdd)}>[ + add ]</button>
+          </div>
         {/if}
       </section>
 
@@ -1284,6 +1339,34 @@
     </div>
   {/if}
 </div>
+
+{#snippet notifierForm()}
+  {#if nForm}
+    {@const k = kindOfN(nForm.kind)}
+    {@const editing = nForm.id !== ''}
+    <form class="plugform" onsubmit={(e) => { e.preventDefault(); submitNotifier(); }}>
+      {#if k}<p class="dim">{k.label}: {k.help}</p>{/if}
+      <label class="field">name <input bind:value={nForm.name} placeholder={k?.label ?? ''} /></label>
+      {#each k?.fields ?? [] as f (f.key)}
+        <label class="field">{f.label}{#if !f.required} <span class="dim">(optional)</span>{/if}
+          {#if f.input === 'select'}
+            <select bind:value={() => nForm!.values[f.key] ?? f.default, (v) => (nForm!.values[f.key] = v)}>
+              {#each f.options as [v, label] (v)}<option value={v}>{label}</option>{/each}
+            </select>
+          {:else if f.input === 'secret'}
+            <input type="password" autocomplete="off" bind:value={nForm.values[f.key]} required={f.required && !editing} placeholder={editing ? 'stored: leave empty to keep' : f.placeholder} />
+          {:else}
+            <input bind:value={nForm.values[f.key]} required={f.required} placeholder={f.default || f.placeholder} />
+          {/if}
+        </label>
+      {/each}
+      <div class="btns">
+        <button type="submit">[ save ]</button>
+        <button type="button" onclick={() => (nForm = null)}>[ cancel ]</button>
+      </div>
+    </form>
+  {/if}
+{/snippet}
 
 {#snippet projectForm()}
   {#if pEdit}
@@ -1466,6 +1549,7 @@
   th { text-align: left; color: var(--dim); font-weight: normal; border-bottom: 1px solid var(--line); padding: .3rem .4rem; }
   td { border-bottom: 1px dashed var(--line); padding: .3rem .4rem; }
   td.file { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .field { display: grid; gap: .2rem; }
   .meter { height: 4px; background: var(--line); }
   .meter span { display: block; height: 100%; background: var(--accent); transition: width .6s; }
   th.mini, td.mini { width: 25%; }

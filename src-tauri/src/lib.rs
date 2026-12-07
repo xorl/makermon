@@ -1,6 +1,7 @@
 mod cams;
 mod codes;
 mod discover;
+mod notifiers;
 mod printers;
 mod projects;
 mod shop;
@@ -119,6 +120,8 @@ struct Mon {
     outbox: Mutex<Vec<projects::Outgoing>>,
     outbox_wake: tokio::sync::Notify,
     sheets: Mutex<HashMap<String, SheetState>>,
+    /// Last send error per notification service (cleared when one gets through), shown on its panel.
+    notify_errors: Mutex<HashMap<String, String>>,
     http: reqwest::Client,
 }
 
@@ -126,12 +129,16 @@ struct Mon {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
-    /// Master switch for job alerts (desktop + Discord). The test button ignores it.
+    /// Master switch for job alerts (desktop + notification services). The test button ignores it.
     notify: bool,
-    /// Also post job alerts to the Discord webhook (when one is stored). Only applies while `notify` is on.
-    discord: bool,
-    /// Which alerts go to Discord (desktop notifications ignore this).
-    discord_events: DiscordEvents,
+    /// Push-notification services (notifiers.rs), each with its own event switches. Secrets are in the
+    /// credential store. Owned by the backend: set_settings keeps these.
+    notifiers: Vec<notifiers::Notifier>,
+    /// Before notification services there was one Discord webhook: read once to move it into `notifiers`, never written.
+    #[serde(skip_serializing)]
+    discord: Option<bool>,
+    #[serde(skip_serializing)]
+    discord_events: Option<notifiers::Events>,
     /// Menu-bar/tray icon.
     tray: bool,
     /// macOS: drop the Dock icon while the tray is on.
@@ -155,11 +162,11 @@ struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, discord: true, discord_events: DiscordEvents::default(), tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
+        Self { notify: true, notifiers: vec![], discord: None, discord_events: None, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
     }
 }
 
-/// The kinds of alert, each switchable for Discord.
+/// The kinds of alert, each switchable per notification service.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ev {
     Finished,
@@ -187,46 +194,46 @@ impl Ev {
     }
 }
 
-/// Per-event Discord switches. All on by default, so a settings.json from before this existed posts everything as it did.
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(default)]
-struct DiscordEvents {
-    finished: bool,
-    progress: bool,
-    failed: bool,
-    cancelled: bool,
-    paused: bool,
-    alarm: bool,
-    stuck: bool,
-    bed_cool: bool,
-    maintenance: bool,
-    plug: bool,
-}
-impl Default for DiscordEvents {
-    fn default() -> Self {
-        Self { finished: true, progress: true, failed: true, cancelled: true, paused: true, alarm: true, stuck: true, bed_cool: true, maintenance: true, plug: true }
+impl Ev {
+    /// Sent as `event` by the webhook service.
+    fn name(self) -> &'static str {
+        match self {
+            Ev::Finished => "finished",
+            Ev::Progress => "progress",
+            Ev::Failed => "failed",
+            Ev::Cancelled => "cancelled",
+            Ev::Paused => "paused",
+            Ev::Alarm => "alarm",
+            Ev::Stuck => "stuck",
+            Ev::BedCool => "bed_cool",
+            Ev::Maintenance => "maintenance",
+            Ev::Plug => "plug",
+        }
     }
-}
-impl DiscordEvents {
-    fn on(&self, ev: Ev) -> bool {
-        match ev {
-            Ev::Finished => self.finished,
-            Ev::Progress => self.progress,
-            Ev::Failed => self.failed,
-            Ev::Cancelled => self.cancelled,
-            Ev::Paused => self.paused,
-            Ev::Alarm => self.alarm,
-            Ev::Stuck => self.stuck,
-            Ev::BedCool => self.bed_cool,
-            Ev::Maintenance => self.maintenance,
-            Ev::Plug => self.plug,
+    fn on(self, e: &notifiers::Events) -> bool {
+        match self {
+            Ev::Finished => e.finished,
+            Ev::Progress => e.progress,
+            Ev::Failed => e.failed,
+            Ev::Cancelled => e.cancelled,
+            Ev::Paused => e.paused,
+            Ev::Alarm => e.alarm,
+            Ev::Stuck => e.stuck,
+            Ev::BedCool => e.bed_cool,
+            Ev::Maintenance => e.maintenance,
+            Ev::Plug => e.plug,
         }
     }
 }
 
 // ---------- secrets ----------
 
+/// The single Discord webhook of older versions; moved into a notification service at launch.
 const DISCORD: &str = "discord_webhook";
+/// A notification service's secret fields, as a JSON map.
+fn notify_key(id: &str) -> String {
+    format!("notify:{id}")
+}
 fn device_key(id: &str) -> String {
     format!("device:{id}")
 }
@@ -236,17 +243,51 @@ fn cam_key(id: &str) -> String {
 }
 // All secrets live in ONE credential-store item ("makermon"/"secrets", a JSON map), read once at launch and
 // cached: one macOS Keychain prompt per app build instead of one per secret per read.
-// ponytail: Windows caps one credential at 2560 bytes, about 15 Discord-webhook-sized secrets; split the map if that's ever hit.
+// Windows caps one credential at 2560 bytes of UTF-16, so there the map is split over "secrets", "secrets.1", ….
 // None = the store couldn't be read (e.g. access denied): writes are refused so a partial map never overwrites it.
 static SECRETS: std::sync::LazyLock<Mutex<Option<HashMap<String, String>>>> = std::sync::LazyLock::new(|| Mutex::new(None));
 
-fn vault() -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new("makermon", "secrets")
+/// UTF-16 units per credential item: under Windows' 1280, unlimited elsewhere (one item, one Keychain prompt).
+const CHUNK: usize = if cfg!(windows) { 1200 } else { usize::MAX };
+
+fn vault(part: usize) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("makermon", &if part == 0 { "secrets".to_string() } else { format!("secrets.{part}") })
+}
+
+/// Splits on character boundaries into pieces of at most CHUNK UTF-16 units (at least one piece).
+fn chunks(s: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut units = 0;
+    for c in s.chars() {
+        if units + c.len_utf16() > CHUNK {
+            out.push(String::new());
+            units = 0;
+        }
+        units += c.len_utf16();
+        out.last_mut().unwrap().push(c);
+    }
+    out
+}
+
+/// The map's JSON, joined from its pieces. Falls back to the first piece alone when it parses by itself:
+/// leftover pieces from a longer map whose clean-up was cut short.
+fn read_vault() -> keyring::Result<String> {
+    let first = vault(0)?.get_password()?;
+    let mut all = first.clone();
+    for i in 1.. {
+        match vault(i).and_then(|e| e.get_password()) {
+            Ok(p) => all += &p,
+            Err(keyring::Error::NoEntry) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let parses = |j: &str| serde_json::from_str::<HashMap<String, String>>(j).is_ok();
+    Ok(if !parses(&all) && parses(&first) { first } else { all })
 }
 
 /// `legacy`: keys stored one-item-each by older versions; moved into the single item on first launch.
 fn load_secrets(legacy: &[String]) {
-    let map = match vault().and_then(|e| e.get_password()) {
+    let map = match read_vault() {
         Ok(json) => serde_json::from_str(&json).map_err(|e| eprintln!("credential store: unreadable secrets: {e}")).ok(),
         Err(keyring::Error::NoEntry) => {
             let old: HashMap<String, String> = legacy.iter()
@@ -268,7 +309,19 @@ fn load_secrets(legacy: &[String]) {
     *SECRETS.lock().unwrap() = map;
 }
 fn write_secrets(map: &HashMap<String, String>) -> Result<(), String> {
-    vault().and_then(|e| e.set_password(&serde_json::to_string(map).unwrap())).map_err(|e| format!("credential store: {e}"))
+    let parts = chunks(&serde_json::to_string(map).unwrap());
+    let err = |e: keyring::Error| format!("credential store: {e}");
+    // ponytail: the pieces aren't written atomically; a crash between two writes can leave a map that doesn't parse.
+    for (i, p) in parts.iter().enumerate().skip(1) {
+        vault(i).and_then(|e| e.set_password(p)).map_err(err)?;
+    }
+    vault(0).and_then(|e| e.set_password(&parts[0])).map_err(err)?;
+    for i in parts.len().. {
+        if vault(i).and_then(|e| e.delete_credential()).is_err() {
+            break; // no more old pieces
+        }
+    }
+    Ok(())
 }
 fn get_secret(key: &str) -> Option<String> {
     SECRETS.lock().unwrap().as_ref()?.get(key).cloned()
@@ -665,49 +718,76 @@ fn notify(app: &AppHandle, ev: Ev, title: String, body: String) {
     alert(app, ev, title, body, None);
 }
 
-/// Desktop notification, plus Discord when it's on and `ev` is ticked for it. `photo`: device whose camera frame goes with the Discord post.
+/// Desktop notification, plus every enabled notification service that has `ev` ticked. `photo`: device whose
+/// camera frame goes with services that can carry one.
 fn alert(app: &AppHandle, ev: Ev, title: String, body: String, photo: Option<String>) {
     if let Err(e) = app.notification().builder().title(&title).body(&body).show() {
         eprintln!("notification: {e}");
     }
-    let to_discord = {
+    let targets: Vec<notifiers::Notifier> = {
         let mon = app.state::<Mon>();
         let s = mon.settings.lock().unwrap();
-        s.discord && s.discord_events.on(ev)
+        s.notifiers.iter().filter(|n| n.enabled && ev.on(&n.events)).cloned().collect()
     };
-    if !to_discord {
+    if targets.is_empty() {
         return;
     }
-    if let Some(hook) = get_secret(DISCORD) {
-        let (a, http) = (app.clone(), app.state::<Mon>().http.clone());
-        spawn(async move {
-            // No camera, or busy (the P1S allows one viewer): post the text alone.
-            let jpg = match photo {
-                Some(id) => grab(&a, &id).await.ok(),
-                None => None,
-            };
-            if let Err(e) = discord(&http, &hook, &title, &body, jpg).await {
-                eprintln!("{e}");
-            }
-        });
-    }
+    let a = app.clone();
+    spawn(async move {
+        // One camera grab for all of them. No camera, or busy (the P1S allows one viewer): text alone.
+        let wants = targets.iter().any(|n| notifiers::kind(&n.kind).is_some_and(|k| k.photo));
+        let jpg = match photo.filter(|_| wants) {
+            Some(id) => grab(&a, &id).await.ok(),
+            None => None,
+        };
+        let jpg = std::sync::Arc::new(jpg);
+        for n in targets {
+            let (a, jpg, title, body) = (a.clone(), jpg.clone(), title.clone(), body.clone());
+            spawn(async move {
+                let _ = deliver(&a, &n, &title, &body, ev.name(), jpg.as_deref()).await;
+            });
+        }
+    });
 }
 
-async fn discord(http: &reqwest::Client, hook: &str, title: &str, body: &str, jpg: Option<Vec<u8>>) -> Result<(), String> {
-    let content = if body.is_empty() { format!("**{title}**") } else { format!("**{title}**\n{body}") };
-    let payload = serde_json::json!({ "content": content });
-    let req = match jpg {
-        Some(j) => {
-            let file = reqwest::multipart::Part::bytes(j).file_name("camera.jpg").mime_str("image/jpeg").map_err(|e| e.to_string())?;
-            http.post(hook).multipart(reqwest::multipart::Form::new().text("payload_json", payload.to_string()).part("files[0]", file))
-        }
-        None => http.post(hook).json(&payload),
-    };
-    req.send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map(drop)
-        .map_err(|e| format!("Discord: {e}"))
+/// Sends through one service and records how it went for its panel.
+async fn deliver(app: &AppHandle, n: &notifiers::Notifier, title: &str, body: &str, event: &str, jpg: Option<&[u8]>) -> Result<(), String> {
+    let secrets: HashMap<String, String> = get_secret(&notify_key(&n.id)).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    let photo = jpg.filter(|_| notifiers::kind(&n.kind).is_some_and(|k| k.photo));
+    let http = app.state::<Mon>().http.clone();
+    let res = notifiers::send(&http, n, &secrets, &notifiers::Msg { title, body, event, photo }).await;
+    {
+        let mon = app.state::<Mon>();
+        let mut errs = mon.notify_errors.lock().unwrap();
+        match &res {
+            Ok(()) => errs.remove(&n.id),
+            Err(e) => {
+                eprintln!("{e}");
+                errs.insert(n.id.clone(), e.clone())
+            }
+        };
+        let _ = app.emit("notify_errors", &*errs);
+    }
+    res
+}
+
+/// Moves the single Discord webhook of older versions into a notification service, with its switches.
+fn migrate_discord(app: &AppHandle) {
+    let mon = app.state::<Mon>();
+    let mut s = mon.settings.lock().unwrap();
+    let (on, events) = (s.discord.take(), s.discord_events.take());
+    let Some(hook) = get_secret(DISCORD) else { return };
+    let id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let secret = serde_json::json!({ "webhook_url": hook }).to_string();
+    if let Err(e) = set_secret(&notify_key(&id), Some(&secret)) {
+        return eprintln!("moving the Discord webhook: {e}");
+    }
+    let n = notifiers::Notifier { id, kind: "discord".into(), name: "Discord".into(), enabled: on.unwrap_or(true), events: events.unwrap_or_default(), config: HashMap::new() };
+    s.notifiers.push(n);
+    match write_settings(app, &s) {
+        Ok(()) => drop(set_secret(DISCORD, None)),
+        Err(e) => eprintln!("moving the Discord webhook: {e}"),
+    }
 }
 
 // ---------- release check ----------
@@ -1062,18 +1142,58 @@ async fn control(app: AppHandle, id: String, action: printers::Action) -> Result
 }
 
 #[tauri::command]
-fn discord_configured() -> bool {
-    get_secret(DISCORD).is_some()
+fn notifier_kinds() -> Vec<notifiers::Kind> {
+    notifiers::kinds()
 }
 
 #[tauri::command]
-fn set_discord(url: Option<String>) -> Result<(), String> {
-    if let Some(u) = url.as_deref().filter(|u| !u.is_empty()) {
-        if !u.starts_with("https://discord.com/api/webhooks/") && !u.starts_with("https://discordapp.com/api/webhooks/") {
-            return Err("That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/…)".into());
-        }
+fn notify_errors(mon: State<Mon>) -> HashMap<String, String> {
+    mon.notify_errors.lock().unwrap().clone()
+}
+
+/// Adds (empty id) or updates a notification service. Empty secret fields keep the stored value, so editing
+/// doesn't mean retyping tokens. Returns the services.
+#[tauri::command]
+fn save_notifier(app: AppHandle, mut notifier: notifiers::Notifier, secrets: HashMap<String, String>) -> Result<Vec<notifiers::Notifier>, String> {
+    if notifier.id.is_empty() {
+        notifier.id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     }
-    set_secret(DISCORD, url.as_deref())
+    let key = notify_key(&notifier.id);
+    let mut merged: HashMap<String, String> = get_secret(&key).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    // ponytail: an optional secret (e.g. an ntfy token) can't be cleared by editing; remove and re-add the service.
+    merged.extend(secrets.into_iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| (k, v.trim().to_string())));
+    notifiers::validate(&mut notifier, &mut merged)?;
+    let json = serde_json::to_string(&merged).unwrap();
+    set_secret(&key, if merged.is_empty() { None } else { Some(json.as_str()) })?;
+    let mon = app.state::<Mon>();
+    let mut s = mon.settings.lock().unwrap();
+    match s.notifiers.iter_mut().find(|n| n.id == notifier.id) {
+        Some(n) => *n = notifier,
+        None => s.notifiers.push(notifier),
+    }
+    write_settings(&app, &s)?;
+    Ok(s.notifiers.clone())
+}
+
+#[tauri::command]
+fn remove_notifier(app: AppHandle, id: String) -> Result<Vec<notifiers::Notifier>, String> {
+    let mon = app.state::<Mon>();
+    let list = {
+        let mut s = mon.settings.lock().unwrap();
+        s.notifiers.retain(|n| n.id != id);
+        write_settings(&app, &s)?;
+        s.notifiers.clone()
+    };
+    mon.notify_errors.lock().unwrap().remove(&id);
+    set_secret(&notify_key(&id), None)?;
+    Ok(list)
+}
+
+/// Sends a test through one service, whatever its switches say.
+#[tauri::command]
+async fn test_notifier(app: AppHandle, id: String) -> Result<(), String> {
+    let n = app.state::<Mon>().settings.lock().unwrap().notifiers.iter().find(|n| n.id == id).cloned().ok_or("that service no longer exists")?;
+    deliver(&app, &n, "MakerMon test", &format!("{} notifications are working", n.name), "test", None).await
 }
 
 #[tauri::command]
@@ -1099,7 +1219,12 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
         let r = if settings.autostart { al.enable() } else { al.disable() };
         r.map_err(|e| format!("start on login: {e}"))?;
     }
-    settings.notified_release = app.state::<Mon>().settings.lock().unwrap().notified_release.clone(); // backend-owned
+    {
+        let mon = app.state::<Mon>();
+        let cur = mon.settings.lock().unwrap();
+        settings.notified_release = cur.notified_release.clone(); // backend-owned
+        settings.notifiers = cur.notifiers.clone(); // changed through save_notifier / remove_notifier
+    }
     write_settings(&app, &settings)?;
     let (tray, dock) = (settings.tray, settings.hide_dock);
     let was = std::mem::replace(&mut *app.state::<Mon>().settings.lock().unwrap(), settings);
@@ -1263,11 +1388,14 @@ async fn test_plug(app: AppHandle, plug: shop::Plug) -> Result<(), String> {
 async fn test_notify(app: AppHandle) -> Result<(), String> {
     let (title, body) = ("MakerMon test", "Notifications are working");
     app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())?;
-    let on = app.state::<Mon>().settings.lock().unwrap().discord;
-    match get_secret(DISCORD).filter(|_| on) {
-        Some(hook) => discord(&app.state::<Mon>().http, &hook, title, body, None).await,
-        None => Ok(()),
+    let targets: Vec<notifiers::Notifier> = app.state::<Mon>().settings.lock().unwrap().notifiers.iter().filter(|n| n.enabled).cloned().collect();
+    let mut errors = vec![];
+    for n in &targets {
+        if let Err(e) = deliver(&app, n, title, body, "test", None).await {
+            errors.push(e);
+        }
     }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1332,6 +1460,7 @@ pub fn run() {
             spawn(codes::load_bambu(h.state::<Mon>().http.clone(), cache));
             let legacy: Vec<String> = std::iter::once(DISCORD.to_string()).chain(devices.iter().map(|d| device_key(d.id()))).collect();
             load_secrets(&legacy); // before any monitor starts: the one Keychain read
+            migrate_discord(&h);
             for d in &devices {
                 start(&h, d.clone());
             }
@@ -1370,7 +1499,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_devices, statuses, add_device, remove_device, discover,
-            control, snapshot, camera_start, camera_stop, webrtc_signal, discord_configured, set_discord, test_notify,
+            control, snapshot, camera_start, camera_stop, webrtc_signal, test_notify, notifier_kinds, notify_errors, save_notifier, remove_notifier, test_notifier,
             get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history,
             set_camera, find_cameras, ffmpeg_available, projects, save_project, remove_project, sheet_script, link_sheet
         ])
@@ -1396,14 +1525,26 @@ mod tests {
     }
 
     #[test]
-    fn discord_events() {
-        use super::{DiscordEvents, Ev};
+    fn alert_events() {
+        use super::Ev;
         for v in ["finished", "failed", "was cancelled", "paused", "raised an alarm"] {
             assert!(Ev::from_verb(v).is_some(), "{v}"); // every printers::transition verb maps to a switch
         }
-        let old: DiscordEvents = serde_json::from_str("{}").unwrap(); // settings.json written before the switches existed
-        assert!(old.on(Ev::Finished) && old.on(Ev::Plug));
-        let some: DiscordEvents = serde_json::from_str(r#"{"paused":false}"#).unwrap();
-        assert!(!some.on(Ev::Paused) && some.on(Ev::Failed));
+        let some: super::notifiers::Events = serde_json::from_str(r#"{"paused":false}"#).unwrap();
+        assert!(!Ev::Paused.on(&some) && Ev::Failed.on(&some));
+        // settings.json from before notification services: the Discord switches are read for the move
+        let old: super::Settings = serde_json::from_str(r#"{"discord":false,"discord_events":{"stuck":false}}"#).unwrap();
+        assert_eq!(old.discord, Some(false));
+        assert!(!old.discord_events.as_ref().unwrap().stuck);
+        assert!(!serde_json::to_string(&old).unwrap().contains("discord")); // and never written back
+    }
+
+    #[test]
+    fn secret_chunks() {
+        let s = "é".repeat(super::CHUNK.min(5000) + 7);
+        let parts = super::chunks(&s);
+        assert_eq!(parts.concat(), s);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= super::CHUNK));
+        assert_eq!(super::chunks(""), [""]);
     }
 }

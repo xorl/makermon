@@ -1,6 +1,6 @@
 {
   "name": "makermon",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Desktop monitor for Bambu Lab, Klipper/Moonraker and FluidNC/GRBL machines",
   "type": "module",
   "scripts": {

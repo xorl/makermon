@@ -1,0 +1,16 @@
+Vesper colour theme, by Rauno Freiberg. MIT License.
+  https://github.com/raunofreiberg/vesper
+  MakerMon's default theme uses its colour values.
+
+Uptime Kuma, by Louis Lam. MIT License.
+  https://github.com/louislam/uptime-kuma
+  MakerMon's list of notification services follows Uptime Kuma's notification
+  providers. No code was copied; MakerMon's implementation is its own.
+
+GRBL, https://github.com/gnea/grbl
+  The alarm and error code numbers and short names come from the GRBL v1.1
+  protocol. The explanations shown in MakerMon are written for MakerMon.
+
+Bambu Lab error and HMS code texts
+  Downloaded from Bambu Lab's public code list while MakerMon runs, and cached
+  on the user's computer. They are not distributed with MakerMon.

@@ -17,7 +17,7 @@
     pos?: string; feed?: number; spindle?: number;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
-  type Form = { kind: Kind | 'fluidnc'; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
+  type Form = { kind: Kind | 'fluidnc' | ''; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
     ['vesper', 'Vesper'], ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
@@ -459,8 +459,9 @@
 
   // ---------- devices ----------
 
+  // No type preselected when adding by hand: a preset Bambu type had people adding a CNC asked for a LAN access code.
   function blankForm(f?: Found): Form {
-    return { kind: f?.kind ?? 'bambu', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
+    return { kind: f?.kind ?? '', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
   }
 
   // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
@@ -473,6 +474,7 @@
 
   async function save() {
     const f = form;
+    if (!f.kind) return;
     const device =
       f.kind === 'bambu' ? { kind: 'bambu', id: '', name: f.name || 'P1S', host: f.host.trim(), serial: f.serial.trim() }
       : f.kind === 'grbl' || f.kind === 'fluidnc'
@@ -1162,15 +1164,22 @@
               <p>Already added.</p>
             {:else}
             <form onsubmit={(e) => { e.preventDefault(); save(); }}>
-        <label>type
-          <select bind:value={form.kind}>
-            <option value="bambu">Bambu Lab (LAN mode)</option>
-            <option value="moonraker">Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
-            <option value="fluidnc">FluidNC CNC (WiFi / Ethernet)</option>
-            <option value="grbl">GRBL 1.1 CNC (grblHAL, ESP3D, other network bridges)</option>
+        <label>machine type
+          <select bind:value={form.kind} required>
+            <option value="" disabled>choose…</option>
+            <optgroup label="3D printers">
+              <option value="bambu">Bambu Lab (LAN mode)</option>
+              <option value="moonraker">Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
+            </optgroup>
+            <optgroup label="CNC">
+              <option value="fluidnc">FluidNC (WiFi / Ethernet)</option>
+              <option value="grbl">GRBL 1.1 (grblHAL, ESP3D, other network bridges)</option>
+            </optgroup>
           </select>
         </label>
-        <label>name <input bind:value={form.name} placeholder="workshop-p1s" /></label>
+        {#if form.kind}
+          <label>name <input bind:value={form.name} placeholder={form.kind === 'fluidnc' || form.kind === 'grbl' ? 'workshop-router' : 'workshop-p1s'} /></label>
+        {/if}
         {#if form.kind === 'bambu'}
           <label>ip <input bind:value={form.host} placeholder="192.168.1.50" required /></label>
           <label>serial <input bind:value={form.serial} required /></label>
@@ -1193,11 +1202,11 @@
             <input bind:value={form.camera_url} placeholder="http://192.168.1.80/snapshot.jpg" />
           </label>
           <p class="dim">status queries only, so it can watch a job gSender is running if the bridge allows a 2nd client.</p>
-        {:else}
+        {:else if form.kind === 'moonraker'}
           <label>moonraker url <input bind:value={form.url} placeholder="http://192.168.1.60:7125" required /></label>
           <label>api key <span class="dim">(optional)</span> <input type="password" bind:value={form.secret} autocomplete="off" /></label>
         {/if}
-        <div class="row"><button type="button" onclick={() => (adding = null)}>[ cancel ]</button><button type="submit">[ add ]</button></div>
+        <div class="row"><button type="button" onclick={() => (adding = null)}>[ cancel ]</button><button type="submit" disabled={!form.kind}>[ add ]</button></div>
             </form>
             {/if}
           </div>

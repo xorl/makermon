@@ -7,7 +7,7 @@
 
 # MakerMon
 
-Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, FluidNC and other network-connected GRBL 1.1 CNC machines. It sends desktop notifications and, if you set it up, Discord messages when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
+Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, FluidNC and other network-connected GRBL 1.1 CNC machines. It sends desktop notifications, and push alerts through Discord, ntfy, Telegram, Pushover and other services you set up, when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
 
 ```sh
 npm install
@@ -39,7 +39,29 @@ Desktop alerts use the OS notification centre: Notification Center on macOS, toa
 - **Bed cooled:** after a job, "bed cooled to 34°, ready to remove the part" once the bed drops below 35 °C. Only jobs that heated the bed past that (+5 °C) count, so cold-plate prints and CNC jobs never alert.
 - **Stuck job:** a running job that shows no progress for 30 min. Progress %, layer and (GRBL) position all count as movement, so a long Bambu print with slow whole-% steps doesn't false-alarm while layers advance.
 
-Discord is an optional extra on top, in its own **discord** box under Config: once a webhook is saved, tick **post alerts to discord**, then pick which alerts go there (job finished, progress marks, failed, cancelled, paused, CNC alarm, stuck, bed cooled, maintenance due, smart plug failed). All are on by default. These switches only affect Discord, not desktop alerts. Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). It's switched separately, so you can keep the webhook stored but pause posting. Turning notifications off silences Discord too. GRBL reports no progress, so only 100% (job done) applies to it; FluidNC jobs run from its SD card do report progress.
+**Notification services** send the same alerts to your phone or chat. Under Config → **add notification service**, pick one and fill in the form. You can add as many as you like, including several of one kind (two Discord channels, say), and each gets its own box with:
+- **send alerts here**, to pause a service without deleting it
+- which alerts it gets (job finished, progress marks, failed, cancelled, paused, CNC alarm, stuck, bed cooled, maintenance due, smart plug failed), all on for a new service; desktop alerts aren't affected
+- **test**, and the last error if a send failed.
+
+| Service | Photo | What you need |
+|---|---|---|
+| Discord | ✓ | channel webhook URL |
+| ntfy | | topic (ntfy.sh or your own server), optional token |
+| Telegram | ✓ | bot token (from @BotFather) and chat ID |
+| Pushover | ✓ | user key and application token |
+| Gotify | | server and application token |
+| Slack, Google Chat, Mattermost, Rocket.Chat | | incoming webhook URL |
+| Microsoft Teams | | Workflows "when a webhook request is received" URL |
+| Matrix | | homeserver, room ID and access token |
+| Home Assistant | | URL, long-lived token and notify service (e.g. `mobile_app_my_phone`) |
+| Pushbullet | | access token |
+| Signal | ✓ | a [signal-cli-rest-api](https://github.com/bbernhard/signal-cli-rest-api) server |
+| Bark (iOS) | | push URL from the app |
+| Webhook | | any URL; receives `{title, body, event, source, time}` as JSON |
+| Apprise | | [Apprise](https://github.com/caronc/apprise) installed (`pip install apprise`): email, SMS and 100+ more services by URL |
+
+The list follows [Uptime Kuma's notification providers](https://github.com/louislam/uptime-kuma/tree/master/server/notification-providers). Finish, fail, cancel, pause, alarm and stuck alerts carry a camera photo on services marked ✓, when the camera answers within 10 s (a P1S already being watched elsewhere just gets the text). Turning notifications off silences every service. Tokens and webhook URLs are kept in the system keychain; editing a service leaves a secret box empty to keep the stored one. A Discord webhook saved by an older version becomes a Discord service automatically, with its switches. GRBL reports no progress, so only 100% (job done) applies to it; FluidNC jobs run from its SD card do report progress.
 
 On macOS MakerMon opts out of App Nap, so a hidden window doesn't slow its checks down. The Mac can still sleep normally; nothing runs while it's asleep.
 
@@ -84,11 +106,11 @@ Bambu: recent firmware only accepts LAN control commands with LAN Only and Devel
 
 Each machine's page has an **extra camera** box: one more camera per machine, such as one on the bed or the bit, or the only camera of a CNC.
 
-- **ONVIF:** enter the camera's address (or use **find onvif cameras**, a WS-Discovery search of the LAN) plus its username and password. MakerMon asks the camera for its stream and snapshot addresses. Live view uses the second profile (usually the low-resolution substream) to save CPU; thumbnails and Discord photos use the camera's snapshot, which needs no decoding.
+- **ONVIF:** enter the camera's address (or use **find onvif cameras**, a WS-Discovery search of the LAN) plus its username and password. MakerMon asks the camera for its stream and snapshot addresses. Live view uses the second profile (usually the low-resolution substream) to save CPU; thumbnails and alert photos use the camera's snapshot, which needs no decoding.
 - **RTSP:** the stream URL, e.g. `rtsp://192.168.1.80:554/stream2`, with the username and password in their own fields. A substream is lighter than the full-resolution stream.
 - **HTTP:** a JPEG snapshot URL or an MJPEG stream.
 
-The password is stored in the system keychain with the other secrets. If the machine has a camera of its own, both show on its page, and **use for thumbnails and Discord photos** picks which one is used for those; a machine without its own camera uses the extra one.
+The password is stored in the system keychain with the other secrets. If the machine has a camera of its own, both show on its page, and **use for thumbnails and alert photos** picks which one is used for those; a machine without its own camera uses the extra one.
 
 RTSP video is decoded by an **ffmpeg bundled with MakerMon**, so nothing needs installing. It's built by `scripts/build-ffmpeg.sh` from the official source, pinned and checksum-checked in `scripts/ffmpeg.env`, with only what a camera needs (RTSP/RTP in, H.264/H.265/MJPEG decoding, scaling, JPEG out): a few MB, LGPL-only, and little attack surface. Release builds use only that copy, never an older system ffmpeg; `npm run tauri dev` falls back to one on the PATH or from Homebrew.
 
@@ -164,7 +186,7 @@ The script rejects requests without the project's secret, which is stored in the
 
 - **Bambu:** `print_error` and HMS codes are translated using Bambu Lab's public code list (`e.bambulab.com/query.php`). It is fetched at launch and cached in the app cache folder, so it still works on a LAN-only network after one online run.
 - **Klipper:** shows Moonraker's error text and Klipper's shutdown message.
-- **GRBL:** `ALARM:n` / `error:n` are translated with the official v1.1 tables, built into the app.
+- **GRBL:** `ALARM:n` / `error:n` are translated with the v1.1 code tables, built into the app (explanations in our own words).
 
 ## Themes
 
@@ -174,7 +196,7 @@ Pick one under Config → Appearance: Vesper (default; [raunofreiberg/vesper](ht
 
 - Job history: `history.jsonl`, jobs in progress: `jobs.json`, workshop extras: `shop.json`, projects: `projects.json`, rows waiting for Google Sheets: `sheet_outbox.json` (same folder).
 - Device list: `devices.json` in the OS app-config folder (`~/Library/Application Support/com.makermon.app/` on macOS, `%APPDATA%\com.makermon.app\` on Windows). It contains no secrets.
-- Secrets (Bambu access codes, Moonraker API keys, extra-camera passwords, the Discord webhook URL, Google Sheets script secrets) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
+- Secrets (Bambu access codes, Moonraker API keys, extra-camera passwords, notification service tokens and webhook URLs, Google Sheets script secrets) are kept in the OS credential store (macOS Keychain or Windows Credential Manager) as one item: service `makermon`, account `secrets`. Windows limits an item to 1280 characters, so there a long list continues in `secrets.1`, `secrets.2`, …. It's read once at launch, so macOS asks at most once per app build; older one-item-per-secret entries are moved into it automatically.
 
 ## Releases (GitHub Actions)
 
@@ -185,3 +207,25 @@ Pick one under Config → Appearance: Vesper (default; [raunofreiberg/vesper](ht
 3. When both builds finish, a **draft** release appears with the macOS `.dmg` (Apple Silicon only) and the Windows `.msi` / `-setup.exe`. Try them, then click Publish.
 
 Builds are cached as much as possible: Rust build output, node_modules, the Windows installer tools and the bundled ffmpeg (rebuilt only when `scripts/ffmpeg.env` changes; Windows' is cross-compiled on a Linux runner). The release runs from `main` and not from a tag push because a new tag can't read the previous release's cache. Caches unused for 7 days are deleted, so the first release after a break is a full build. The builds are unsigned: on macOS go to Privacy & Security → **Open Anyway**; on Windows choose SmartScreen → More info → **Run anyway**.
+
+### Dependency updates
+
+- **deps** (`.github/workflows/deps.yml`, Mondays and on demand) updates Rust and npm packages within the version ranges in `Cargo.toml` and `package.json`, so no major upgrades. It then runs the tests, regenerates `THIRD_PARTY_NOTICES.txt`, checks every shipped component's license, and runs `cargo audit` and `npm audit`. The result is one pull request, `deps/update`, with a report: what changed, any license changes, and whether the checks passed. If the checks fail, the title says so. Review it and merge.
+- **licenses** (`.github/workflows/licenses.yml`, every pull request and dependency change on `main`) fails if a dependency's license isn't on the allowed list in `scripts/third-party-notices.py`, or if `THIRD_PARTY_NOTICES.txt` wasn't regenerated.
+
+For the deps workflow to open pull requests, turn on Settings → Actions → General → **Allow GitHub Actions to create and approve pull requests**.
+
+## License
+
+MakerMon is free software under the [GNU General Public License v3.0 or later](LICENSE) (GPL-3.0-or-later).
+
+- **Use it anywhere**, at home or in a business, on as many machines as you like, at no cost.
+- **Change it and share it**, as long as what you distribute stays under the GPL, with its source code. Nobody can take MakerMon, close it up and sell it as their own.
+
+MakerMon includes third-party software under other licenses (all of which allow this): FFmpeg (LGPL-2.1-or-later) and about 300 Rust and JavaScript libraries, mostly MIT and Apache-2.0. [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) lists every one with its license text, and it's included in the installers next to `LICENSE`. It's generated by `scripts/third-party-notices.py`.
+
+**Name and logo:** forks are welcome, but please give yours a different name and logo, so people don't mistake it for MakerMon or come here for support. The code is GPL; the MakerMon name and the artwork in `branding/` identify this project.
+
+## Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md). In short, sign off your commits (`git commit -s`) to confirm you have the right to submit them under the GPL.

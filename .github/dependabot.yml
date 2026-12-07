@@ -1,0 +1,30 @@
+# Dependabot keeps the GitHub Actions in .github/workflows up to date. Rust and npm version bumps come from the
+# weekly "deps" workflow instead (one PR with tests, license check and regenerated notices), so Dependabot only
+# opens security fixes for those: open-pull-requests-limit 0 turns off its version updates but not its
+# security updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+    commit-message:
+      prefix: CI
+    labels: [dependencies]
+
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [dependencies, security]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels: [dependencies, security]

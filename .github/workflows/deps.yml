@@ -1,0 +1,100 @@
+# Weekly dependency update: bumps Rust and npm packages within the version ranges in Cargo.toml and
+# package.json, runs the tests, regenerates THIRD_PARTY_NOTICES.txt, checks every shipped component's license
+# against the allowed list, runs security audits, and opens (or updates) one pull request with a report.
+#
+# Needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
+name: deps
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: deps
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  update:
+    # Windows, like the release build: the app's Rust code compiles there without extra system packages.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: deps
+          cache-on-failure: true
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Update dependencies
+        run: |
+          npm ci
+          npm update
+          (cd src-tauri && cargo update)
+
+      - name: Tests
+        id: tests
+        continue-on-error: true
+        run: |
+          npm run build # the Rust build embeds the built frontend
+          npm run check
+          (cd src-tauri && cargo test --locked)
+
+      - name: Regenerate THIRD_PARTY_NOTICES.txt
+        run: python scripts/third-party-notices.py
+
+      - name: Check licenses
+        id: notices
+        continue-on-error: true
+        run: python scripts/third-party-notices.py --check 2>&1 | tee "$RUNNER_TEMP/check.log"; exit "${PIPESTATUS[0]}"
+
+      - name: Security audits
+        continue-on-error: true
+        run: |
+          (cd src-tauri && cargo audit) > "$RUNNER_TEMP/cargo-audit.log" 2>&1 || true
+          npm audit > "$RUNNER_TEMP/npm-audit.log" 2>&1 || true
+
+      - name: Write report
+        env:
+          TESTS: ${{ steps.tests.outcome }}
+          NOTICES: ${{ steps.notices.outcome }}
+          CHECK_LOG: ${{ runner.temp }}/check.log
+          CARGO_AUDIT_LOG: ${{ runner.temp }}/cargo-audit.log
+          NPM_AUDIT_LOG: ${{ runner.temp }}/npm-audit.log
+        run: python scripts/deps-report.py > "$RUNNER_TEMP/report.md"
+
+      - name: Open or update the pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: deps/update
+          delete-branch: true
+          add-paths: |
+            package-lock.json
+            src-tauri/Cargo.lock
+            THIRD_PARTY_NOTICES.txt
+          commit-message: Update dependencies
+          signoff: true # DCO, see CONTRIBUTING.md
+          title: "${{ (steps.tests.outcome == 'success' && steps.notices.outcome == 'success') && 'Update dependencies' || 'Update dependencies (checks failing, see report)' }}"
+          body-path: ${{ runner.temp }}/report.md
+          labels: dependencies

@@ -1,0 +1,11 @@
+name: Feature request
+description: Support for a machine or service, or an idea
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like
+      description: What you want to do, and why. For a new machine or notification service, link its API docs if you can.
+    validations:
+      required: true

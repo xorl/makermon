@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_rustls::{client::TlsStream, TlsConnector};
 
-#[derive(Serialize, Clone, Default, Debug)]
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
 pub struct Status {
     pub id: String,
     pub name: String,
@@ -448,7 +448,7 @@ pub(crate) fn take_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// GRBL has no notion of a "job"; Run → Idle after this long counts as finished, shorter is a jog/MDI move.
 /// ponytail: calibration knob, tune if short jobs go unnoticed or long manual moves notify.
-const MIN_JOB: Duration = Duration::from_secs(30);
+pub(crate) const MIN_JOB: Duration = Duration::from_secs(30);
 /// Status query rate while something is happening (job running or paused, jogging, homing)…
 const POLL: Duration = Duration::from_millis(500);
 /// …and while the machine sits idle: these are ESP32 controllers busy with WiFi and motion, so don't chatter.

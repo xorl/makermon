@@ -7,7 +7,7 @@
 
 # MakerMon
 
-Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, FluidNC and other network-connected GRBL 1.1 CNC machines. It sends desktop notifications, and push alerts through Discord, ntfy, Telegram, Pushover and other services you set up, when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
+Desktop monitor (Tauri 2 + Svelte) for Bambu Lab P1S (LAN mode), Klipper/Moonraker printers such as the Snapmaker U1, and CNC machines, watched through the sender that runs them (gSender, CNCjs, Universal Gcode Sender, OpenBuilds CONTROL, bCNC) or straight from a FluidNC / GRBL 1.1 controller. It sends desktop notifications, and push alerts through Discord, ntfy, Telegram, Pushover and other services you set up, when a job finishes, fails, is cancelled, pauses, or (CNC) alarms.
 
 ```sh
 npm install
@@ -22,8 +22,26 @@ cd src-tauri && cargo test
 |---|---|---|
 | Bambu P1S | MQTT over TLS on port 8883 (user `bblp`), camera over TLS on port 6000 | IP, serial number, LAN access code (on the printer: Settings → Network). Discovered automatically over SSDP (UDP 2021). |
 | Klipper (U1/Fluidd) | Moonraker HTTP, polled every 3 s; camera = Fluidd's first webcam snapshot, looked up once (again after a failure or 10 min) so camera traffic goes straight to the camera, not through Moonraker | URL, e.g. `http://ip:7125` (or `http://ip` through Fluidd). Found by scanning the local /24 network. |
+| CNC through its sender | The sender's own remote / pendant server on the PC that runs the machine (see below). Listens only | the sender and the PC's address, e.g. `192.168.1.20:8000`. Added by hand. |
 | FluidNC | Telnet on port 23; sends only the `?` status query (every 0.5 s while something's happening, every 2 s at rest, to go easy on the ESP32), so it can watch a job gSender is streaming | host (`fluidnc.local` or IP). Jobs run from its SD card / flash report `SD:<percent>,<file>`, so they get the file name, progress, time left and a real finished-or-cancelled result. Streamed jobs work like GRBL below. Added by hand (see below). |
 | GRBL 1.1 | TCP (telnet bridge such as grblHAL or ESP3D, usually port 23; Genmitsu's ESP32 Wi-Fi controller uses 10086, picked by its own type in the add form) or UDP; sends only the `?` status query | host and port. Run → Idle after ≥30 s counts as "finished" (`MIN_JOB` in `printers.rs`). A CNC's snapshot camera (often an ESP32-CAM) is polled at most twice a second in live view. |
+
+### CNC through its sender (recommended)
+
+A GRBL controller takes one connection. Most ESP32 Wi-Fi controllers (Genmitsu, ESP3D) allow only one client, so while MakerMon is connected straight to the controller, gSender can't connect, and the other way round. Watching through the sender avoids that: the sender keeps the controller, and MakerMon reads the job from the sender's remote-access server. It sends the machine nothing, so the machine's page has no controls for these machines: run it from the sender.
+
+| Sender | Remote access | Turn it on | MakerMon gets |
+|---|---|---|---|
+| [gSender](https://github.com/Sienci-Labs/gsender) | Remote Mode: phone and tablet UI, socket.io | Settings → Remote Mode on; use the address it shows (port 8000 by default) | state, file, progress, time left, position, feed, spindle |
+| [CNCjs](https://github.com/cncjs/cncjs) | web UI, socket.io | start it with `--allow-remote-access` (or run MakerMon on the same PC, `127.0.0.1:8000`); give a user name and password if it has users | state, file, progress, time left, position, feed, spindle |
+| [Universal Gcode Sender](https://github.com/winder/Universal-G-Code-Sender) | web pendant, HTTP | start the web pendant (port 8080 by default) | state, file, progress, time left, position, feed, spindle |
+| [OpenBuilds CONTROL](https://github.com/OpenBuilds/OpenBuilds-CONTROL) | always on, port 3000, socket.io | allow port 3000 through the PC's firewall | state, progress (lines sent), position, feed, spindle |
+| [bCNC](https://github.com/vlachoudis/bCNC) | web pendant, HTTP | start the pendant and turn off local-only | state and position; no progress, so a run of ≥30 s that ends counts as finished |
+| Candle | none | can't be watched: use a direct connection | |
+
+How it listens: gSender gets `addclient` and CNCjs gets `attach` (in releases before `attach`, `open` on the port the sender already has open, which only adds a listener). Both add MakerMon as a listener on the port the sender already has open; MakerMon never opens a port itself. UGS and bCNC are read with HTTP status requests, once a second during a job and every 3 s at rest. OpenBuilds pushes its status to every client.
+
+A direct connection to the controller is still there, for FluidNC jobs run from its SD card, or a machine you never run from a sender.
 
 CNC machines are always added by hand: **scan network** never connects to them. They're ESP32 controllers, and a probe opening a second telnet connection could take the one slot an ESP3D bridge allows and knock gSender off mid-job.
 
@@ -90,6 +108,7 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
   - Klipper: speed %, firmware restart.
   - GRBL: feed/spindle overrides, soft reset.
 - **Console:** send one G-code line at a time.
+- A CNC watched through its sender has no controls here: run it from the sender.
 - **Camera:** the control page shows the full-frame-rate feed: the P1S's own stream, Fluidd's MJPEG `stream_url`, or a GRBL camera URL (MJPEG streams run at full rate; plain JPEG URLs are polled at up to 10 fps). A dropped feed retries after 2, 4, 8, 16 and 30 s, then stops and offers **retry camera** after a 15 s cooldown, so a busy camera isn't hammered. The P1S allows only one camera viewer at a time, so Bambu Studio or Handy watching it causes `Connection reset by peer`.
 
 - **Macros:** named buttons that send G-code one line at a time (park, probe Z, cooldown, or a Klipper macro name). Each line passes the same safety rule as the console and the run stops at the first refused line.

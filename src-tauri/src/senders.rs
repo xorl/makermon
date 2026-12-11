@@ -1,0 +1,862 @@
+//! CNC machines watched through the sender that runs them (gSender, CNCjs, Universal Gcode Sender,
+//! OpenBuilds CONTROL, bCNC) instead of through a second connection to the controller.
+//!
+//! Most GRBL controllers (a USB port, an ESP32 Wi-Fi bridge such as Genmitsu's) take one client at a time:
+//! while MakerMon holds the connection the sender can't send, and the other way round. Each sender here
+//! already serves a remote UI for phones and tablets, and MakerMon reads that same feed. It only ever asks
+//! to be added as a listener on a connection the sender already has open: it never opens a machine port,
+//! never sends G-code and offers no controls for these machines (`lib.rs` refuses them).
+//!
+//! Protocols, from each project's public source:
+//! - gSender (socket.io 4, remote mode): `list` → `serialport:list`, then `addclient <port>` for the port in use.
+//! - CNCjs (socket.io 2, JWT): `POST /api/signin`, then `attach <port>`; releases before `attach` existed get
+//!   `open <port>`, sent only for a port the list says is open (CNCjs then just adds the listener).
+//! - Both then push `controller:state`, `sender:status` (file, lines sent, time left) and `workflow:state`.
+//! - OpenBuilds CONTROL (socket.io 4, port 3000): broadcasts `status` to every client. MakerMon sends nothing.
+//! - UGS web pendant: `GET /api/v1/status/getStatus`. bCNC pendant: `GET /state`.
+
+use std::{convert::Infallible, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::time::{interval_at, sleep, timeout, Instant};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+use crate::printers::{Status, MIN_JOB};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum App {
+    Gsender,
+    Cncjs,
+    Ugs,
+    Openbuilds,
+    Bcnc,
+}
+
+impl App {
+    pub fn label(self) -> &'static str {
+        match self {
+            App::Gsender => "gSender",
+            App::Cncjs => "CNCjs",
+            App::Ugs => "UGS",
+            App::Openbuilds => "OpenBuilds CONTROL",
+            App::Bcnc => "bCNC",
+        }
+    }
+    /// What to switch on when the sender can't be reached.
+    fn how(self) -> &'static str {
+        match self {
+            App::Gsender => "turn on remote mode in gSender and use the address it shows",
+            App::Cncjs => "start CNCjs with --allow-remote-access, or run MakerMon on the same PC",
+            App::Ugs => "start the web pendant in UGS (port 8080 unless changed)",
+            App::Openbuilds => "OpenBuilds CONTROL serves it on port 3000; allow that through the firewall",
+            App::Bcnc => "start bCNC's web pendant with local-only turned off (port 8080 unless changed)",
+        }
+    }
+}
+
+/// Sender polled over HTTP (UGS, bCNC): pace while a job runs, and at rest. They're PCs, not ESP32s.
+const HTTP_POLL: Duration = Duration::from_secs(1);
+const HTTP_IDLE_POLL: Duration = Duration::from_secs(3);
+/// Socket senders push often (OpenBuilds every 100 ms): position-only updates reach the UI at most this often.
+const MINOR_EVERY: Duration = Duration::from_secs(1);
+/// While the sender has no machine connected, ask again this often (`list` only enumerates ports).
+const RELIST: Duration = Duration::from_secs(5);
+const RETRY: Duration = Duration::from_secs(5);
+
+// ---------- what a sender reports, made uniform ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Running,
+    Paused,
+}
+
+/// One reading from a sender.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Snap {
+    /// The sender has the machine connected.
+    pub connected: bool,
+    /// GRBL machine state as the sender names it: Idle, Run, Hold, Door, Alarm, Jog, Home, Check, Sleep, or "".
+    pub machine: String,
+    /// The sender is running a file. None: no file job (jogging and console moves aren't jobs).
+    pub job: Option<Job>,
+    pub file: Option<String>,
+    pub progress: Option<f64>,
+    pub remaining_min: Option<f64>,
+    pub pos: Option<String>,
+    pub feed: Option<f64>,
+    pub spindle: Option<f64>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    None,
+    /// Position, feed, spindle or time left.
+    Minor,
+    /// Online, state, file, progress or error: shown at once.
+    Major,
+}
+
+/// Turns readings into a Status with the same job rules as the printers: printing → done / cancelled,
+/// sticky until the next job.
+pub struct Tracker {
+    pub last: Status,
+    since: Option<Instant>,
+    /// Furthest progress of this job: a sender rewinds its counters when it stops, so the last reading may be 0.
+    best: Option<f64>,
+}
+
+impl Tracker {
+    pub fn new(id: String, name: String) -> Self {
+        Tracker { last: Status { id, name, ..Default::default() }, since: None, best: None }
+    }
+
+    /// fold + classify in one step; the watch loops do the two apart because they change `error` in between.
+    #[cfg(test)]
+    fn apply(&mut self, s: &Snap, now: Instant) -> Change {
+        let old = self.last.clone();
+        self.fold(s, now);
+        classify(&old, &self.last)
+    }
+
+    fn fold(&mut self, s: &Snap, now: Instant) {
+        let prev_state = self.last.state.clone();
+        let prev = prev_state.as_str();
+        let machine = s.machine.split(':').next().unwrap_or("").trim().to_lowercase();
+        let state = match s.job {
+            _ if machine == "alarm" => "alarm".to_string(),
+            Some(Job::Running) => "printing".into(),
+            Some(Job::Paused) => "paused".into(),
+            None => match prev {
+                "printing" | "paused" => match self.best {
+                    // A file job knows how far it got: all of it is finished, anything less was stopped.
+                    Some(p) => if p >= 99.5 { "done" } else { "cancelled" }.into(),
+                    // bCNC reports no progress: like direct GRBL, a long enough run counts as finished.
+                    None if prev == "printing" && self.since.is_some_and(|t| now - t >= MIN_JOB) => "done".into(),
+                    None if prev == "paused" => "cancelled".into(),
+                    None => "idle".into(),
+                },
+                "done" | "cancelled" if matches!(machine.as_str(), "idle" | "") => prev.to_string(),
+                _ if machine.is_empty() => "idle".into(),
+                _ => machine.clone(),
+            },
+        };
+        let active = matches!(state.as_str(), "printing" | "paused");
+        if active && !matches!(prev, "printing" | "paused") {
+            (self.since, self.best) = (Some(now), None);
+            (self.last.error, self.last.file, self.last.progress, self.last.remaining_min) = (None, None, None, None);
+        }
+        if active {
+            if let Some(p) = s.progress {
+                let p = p.clamp(0.0, 100.0);
+                self.best = Some(self.best.map_or(p, |b| b.max(p)));
+                self.last.progress = Some(p);
+            }
+            self.last.remaining_min = s.remaining_min;
+            if s.file.is_some() {
+                self.last.file = s.file.clone();
+            }
+        } else {
+            self.since = None;
+            self.last.remaining_min = None;
+            self.last.progress = match state.as_str() {
+                "done" => self.best.map(|_| 100.0),
+                "cancelled" => self.best,
+                _ => None,
+            };
+            if state == "idle" {
+                self.best = None;
+            }
+        }
+        if s.pos.is_some() {
+            self.last.pos = s.pos.clone();
+        }
+        (self.last.feed, self.last.spindle) = (s.feed.or(self.last.feed), s.spindle.or(self.last.spindle));
+        self.last.state = state;
+        self.last.online = s.connected;
+    }
+}
+
+/// What changed between two statuses, for how soon to show it.
+pub fn classify(old: &Status, new: &Status) -> Change {
+    let major = old.online != new.online
+        || old.state != new.state
+        || old.file != new.file
+        || old.error != new.error
+        || old.progress.map(f64::floor) != new.progress.map(f64::floor);
+    if major {
+        Change::Major
+    } else if old != new {
+        Change::Minor
+    } else {
+        Change::None
+    }
+}
+
+/// Show now, or hold a position-only change until MINOR_EVERY has passed since the last one shown.
+fn due(c: Change, shown: &mut Option<Instant>) -> bool {
+    let go = c == Change::Major || (c == Change::Minor && shown.is_none_or(|t| t.elapsed() >= MINOR_EVERY));
+    if go {
+        *shown = Some(Instant::now());
+    }
+    go
+}
+
+// ---------- each sender's data → Snap ----------
+
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn pos3(x: &Value, y: &Value, z: &Value) -> Option<String> {
+    Some(format!("X{:.3} Y{:.3} Z{:.3}", num(x)?, num(y)?, num(z)?))
+}
+
+fn basename(path: &str) -> Option<String> {
+    path.rsplit(['/', '\\']).next().map(str::trim).filter(|f| !f.is_empty()).map(String::from)
+}
+
+/// CNCjs / gSender `controller:state` (Grbl or grblHAL): `{ status: { activeState, wpos: {x,y,z}, feedrate, spindle } }`.
+pub fn controller_state(s: &mut Snap, state: &Value) {
+    let st = &state["status"];
+    if let Some(a) = st["activeState"].as_str() {
+        s.machine = a.to_string();
+    }
+    let w = &st["wpos"];
+    s.pos = pos3(&w["x"], &w["y"], &w["z"]).or(s.pos.take());
+    s.feed = num(&st["feedrate"]).or(s.feed);
+    s.spindle = num(&st["spindle"]).or(s.spindle);
+}
+
+/// CNCjs / gSender `sender:status`: `{ name, total, received, remainingTime (ms) }`.
+pub fn sender_status(s: &mut Snap, v: &Value) {
+    s.file = v["name"].as_str().and_then(basename);
+    let (total, done) = (num(&v["total"]).unwrap_or(0.0), num(&v["received"]).unwrap_or(0.0));
+    s.progress = (total > 0.0).then(|| done / total * 100.0);
+    s.remaining_min = num(&v["remainingTime"]).filter(|&ms| ms > 0.0 && done < total).map(|ms| ms / 60_000.0);
+}
+
+/// CNCjs / gSender `workflow:state`: idle | running | paused.
+pub fn workflow_state(s: &mut Snap, w: &str) {
+    s.job = match w {
+        "running" => Some(Job::Running),
+        "paused" => Some(Job::Paused),
+        _ => None,
+    };
+}
+
+/// UGS `GET /api/v1/status/getStatus`.
+pub fn ugs(v: &Value) -> Snap {
+    let state = v["state"].as_str().unwrap_or("UNKNOWN");
+    let (rows, done) = (num(&v["rowCount"]).unwrap_or(0.0), num(&v["completedRowCount"]).unwrap_or(0.0));
+    // A loaded file isn't a job: only once rows are going out (a console move also shows RUN).
+    let sending = rows > 0.0 && (done > 0.0 || num(&v["sendDuration"]).unwrap_or(0.0) > 0.0);
+    let w = &v["workCoord"];
+    Snap {
+        connected: !matches!(state, "DISCONNECTED" | "CONNECTING" | "UNKNOWN"),
+        machine: state.to_string(),
+        job: match state {
+            "RUN" if sending => Some(Job::Running),
+            "HOLD" | "DOOR" | "TOOL" if sending => Some(Job::Paused),
+            _ => None,
+        },
+        file: v["fileName"].as_str().and_then(basename),
+        progress: (rows > 0.0).then(|| done / rows * 100.0),
+        remaining_min: num(&v["sendRemainingDuration"]).filter(|&ms| ms > 0.0).map(|ms| ms / 60_000.0),
+        pos: pos3(&w["x"], &w["y"], &w["z"]),
+        feed: num(&v["feedSpeed"]),
+        spindle: num(&v["spindleSpeed"]),
+    }
+}
+
+/// bCNC pendant `GET /state`: `{ state, wx, wy, wz }`. No file or progress.
+pub fn bcnc(v: &Value) -> Snap {
+    let state = v["state"].as_str().unwrap_or("").to_string();
+    let raw = state.split(':').next().unwrap_or("").trim().to_string();
+    Snap {
+        connected: !(raw.is_empty() || raw.to_lowercase().starts_with("not connected")),
+        job: match raw.as_str() {
+            "Run" => Some(Job::Running),
+            "Hold" => Some(Job::Paused),
+            _ => None,
+        },
+        machine: raw,
+        pos: pos3(&v["wx"], &v["wy"], &v["wz"]),
+        ..Default::default()
+    }
+}
+
+/// OpenBuilds CONTROL `status`. `total`: the most lines queued since the job started (it sends only what's left).
+pub fn openbuilds(v: &Value, total: &mut f64) -> Snap {
+    // 0 not connected, 1 opening, 2 connected, 3 playing, 4 paused, 5 alarm, 6 firmware upgrade
+    let conn = num(&v["comms"]["connectionStatus"]).unwrap_or(0.0) as u8;
+    let run = v["comms"]["runStatus"].as_str().unwrap_or("");
+    let raw = run.split(':').next().unwrap_or("");
+    let grbl = ["Idle", "Run", "Hold", "Door", "Alarm", "Jog", "Home", "Check", "Sleep"];
+    let job = match conn {
+        3 => Some(Job::Running),
+        4 => Some(Job::Paused),
+        _ => None,
+    };
+    let left = num(&v["comms"]["queue"]).unwrap_or(0.0);
+    if job.is_some() {
+        *total = total.max(left);
+    } else {
+        *total = 0.0;
+    }
+    let w = &v["machine"]["position"]["work"];
+    let o = &v["machine"]["overrides"];
+    Snap {
+        connected: matches!(conn, 2..=5),
+        machine: if conn == 5 { "Alarm".into() } else if grbl.contains(&raw) { raw.into() } else { String::new() },
+        job,
+        progress: (job.is_some() && *total > 0.0).then(|| (*total - left) / *total * 100.0),
+        pos: pos3(&w["x"], &w["y"], &w["z"]),
+        feed: num(&o["realFeed"]),
+        spindle: num(&o["realSpindle"]),
+        ..Default::default()
+    }
+}
+
+// ---------- minimal Socket.IO client ----------
+
+type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[derive(Debug, PartialEq)]
+pub enum Packet {
+    Open(Value),
+    Ping,
+    Pong,
+    Connect,
+    ConnectError(String),
+    Disconnect,
+    Event(String, Vec<Value>),
+    Ack(u64, Vec<Value>),
+    Other,
+}
+
+/// One Engine.IO text packet. Same framing in Engine.IO 3 and 4 over a WebSocket: one packet per frame.
+pub fn parse(text: &str) -> Packet {
+    let mut c = text.chars();
+    match c.next() {
+        Some('0') => Packet::Open(serde_json::from_str(c.as_str()).unwrap_or(Value::Null)),
+        Some('2') => Packet::Ping,
+        Some('3') => Packet::Pong,
+        Some('4') => {
+            let rest = c.as_str();
+            let (kind, mut body) = (rest.chars().next(), rest.get(1..).unwrap_or(""));
+            if body.starts_with('/') {
+                body = body.split_once(',').map_or("", |(_, b)| b); // "/namespace," (only "/" is used here)
+            }
+            let digits = body.len() - body.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let (id, json) = (body[..digits].parse::<u64>().ok(), &body[digits..]);
+            let args = || serde_json::from_str::<Vec<Value>>(json).unwrap_or_default();
+            match kind {
+                Some('0') => Packet::Connect,
+                Some('1') => Packet::Disconnect,
+                Some('2') => {
+                    let mut a = args();
+                    if a.is_empty() || !a[0].is_string() {
+                        return Packet::Other;
+                    }
+                    let name = a.remove(0).as_str().unwrap_or_default().to_string();
+                    Packet::Event(name, a)
+                }
+                Some('3') => id.map_or(Packet::Other, |id| Packet::Ack(id, args())),
+                Some('4') => {
+                    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+                    Packet::ConnectError(v["message"].as_str().or(v.as_str()).unwrap_or("refused").to_string())
+                }
+                _ => Packet::Other,
+            }
+        }
+        _ => Packet::Other,
+    }
+}
+
+pub fn event(name: &str, args: &[Value], ack: Option<u64>) -> String {
+    let mut a = vec![json!(name)];
+    a.extend_from_slice(args);
+    format!("42{}{}", ack.map(|i| i.to_string()).unwrap_or_default(), Value::Array(a))
+}
+
+struct Sio {
+    ws: Ws,
+    /// Engine.IO 3 (socket.io 2): the client sends the pings. In 4 the server does and the client answers.
+    v3: bool,
+    ping_every: Duration,
+}
+
+impl Sio {
+    async fn connect(base: &reqwest::Url, v3: bool, token: Option<&str>) -> Result<Sio, String> {
+        let mut u = base.clone();
+        u.set_scheme("ws").map_err(|_| "the address must start with http://")?;
+        u.set_path("/socket.io/");
+        u.set_query(None);
+        u.query_pairs_mut().append_pair("EIO", if v3 { "3" } else { "4" }).append_pair("transport", "websocket");
+        if let Some(t) = token {
+            u.query_pairs_mut().append_pair("token", t);
+        }
+        let (ws, _) = timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(u.as_str()))
+            .await
+            .map_err(|_| "connection timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        let mut io = Sio { ws, v3, ping_every: Duration::from_secs(25) };
+        let wait = Duration::from_secs(10);
+        let Packet::Open(o) = timeout(wait, io.next()).await.map_err(|_| "no socket.io handshake")?? else {
+            return Err("not a socket.io server".into());
+        };
+        io.ping_every = Duration::from_millis(o["pingInterval"].as_u64().unwrap_or(25_000).clamp(1_000, 60_000));
+        if !v3 {
+            io.send("40").await?; // socket.io 4 waits for the client to join the default namespace
+        }
+        match timeout(wait, io.next()).await.map_err(|_| "socket.io didn't accept the connection")?? {
+            Packet::Connect => Ok(io),
+            Packet::ConnectError(e) => Err(format!("refused: {e}")),
+            p => Err(format!("unexpected socket.io reply {p:?}")),
+        }
+    }
+
+    async fn send(&mut self, text: &str) -> Result<(), String> {
+        self.ws.send(Message::text(text)).await.map_err(|e| e.to_string())
+    }
+
+    async fn emit(&mut self, name: &str, args: &[Value], ack: Option<u64>) -> Result<(), String> {
+        self.send(&event(name, args, ack)).await
+    }
+
+    /// Next packet worth handling; answers Engine.IO 4 pings on the way.
+    async fn next(&mut self) -> Result<Packet, String> {
+        loop {
+            let m = self.ws.next().await.ok_or("connection closed")?.map_err(|e| e.to_string())?;
+            let Message::Text(t) = m else {
+                if let Message::Close(_) = m {
+                    return Err("connection closed".into());
+                }
+                continue;
+            };
+            match parse(t.as_str()) {
+                Packet::Ping if !self.v3 => self.send("3").await?,
+                Packet::Pong | Packet::Ping | Packet::Other => {}
+                p => return Ok(p),
+            }
+        }
+    }
+}
+
+/// A CNCjs user name and password, for a CNCjs that has users set up.
+pub type Login = Option<(String, String)>;
+
+async fn cncjs_token(http: &reqwest::Client, base: &reqwest::Url, login: &Login) -> Result<String, String> {
+    let body = match login {
+        Some((user, pass)) => json!({ "name": user, "password": pass }),
+        None => json!({}),
+    };
+    let url = base.join("/api/signin").map_err(|e| e.to_string())?;
+    let r = http.post(url).json(&body).timeout(Duration::from_secs(10)).send().await.map_err(|e| e.to_string())?;
+    if r.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("CNCjs sign-in failed: check the user name and password".into());
+    }
+    let v: Value = r.error_for_status().map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+    v["token"].as_str().map(String::from).ok_or_else(|| "CNCjs sent no token".into())
+}
+
+/// Pick the port the sender has open: gSender marks network controllers with an object, serial ones with true.
+pub fn port_in_use(list: &Value) -> Option<String> {
+    list.as_array()?.iter().find_map(|p| {
+        let used = match &p["inuse"] {
+            Value::Bool(b) => *b,
+            Value::Null => false,
+            Value::Object(_) => true,
+            v => v.as_str().is_some_and(|s| !s.is_empty()),
+        };
+        used.then(|| p["port"].as_str().map(String::from)).flatten()
+    })
+}
+
+enum Joining {
+    No,
+    /// CNCjs: waiting for the ack of `attach` (or of `open`, its fallback on older releases).
+    Ack { id: u64, port: String, until: Instant, fallback: bool },
+}
+
+async fn watch_socket(app: App, http: &reqwest::Client, base: &reqwest::Url, login: &Login, t: &mut Tracker, on: &impl Fn(Status)) -> Result<Infallible, String> {
+    let token = match app {
+        App::Cncjs => Some(cncjs_token(http, base, login).await?),
+        _ => None,
+    };
+    let mut io = Sio::connect(base, app == App::Cncjs, token.as_deref()).await?;
+    let listener = app != App::Openbuilds; // OpenBuilds broadcasts to everyone: nothing to ask for
+    let mut snap = Snap::default();
+    // interval() fires at once; these should first fire one period from now.
+    let (mut ping, mut relist) = (interval_at(Instant::now() + io.ping_every, io.ping_every), interval_at(Instant::now() + RELIST, RELIST));
+    let (mut joining, mut ack_id, mut total) = (Joining::No, 0u64, 0.0);
+    let (mut shown, v3) = (None, io.v3);
+    let no_machine = format!("{} is running but has no machine connected", app.label());
+    t.last.error = listener.then(|| no_machine.clone());
+    if listener {
+        io.emit("list", &[], None).await?;
+    }
+    on(t.last.clone());
+    loop {
+        let before = t.last.clone();
+        let deadline = match &joining {
+            Joining::Ack { until, .. } => *until,
+            Joining::No => Instant::now() + Duration::from_secs(3600),
+        };
+        tokio::select! {
+            _ = ping.tick(), if v3 => io.send("2").await?,
+            _ = relist.tick(), if listener && !snap.connected && matches!(joining, Joining::No) => io.emit("list", &[], None).await?,
+            _ = tokio::time::sleep_until(deadline), if matches!(joining, Joining::Ack { .. }) => {
+                let Joining::Ack { port, fallback, .. } = std::mem::replace(&mut joining, Joining::No) else { unreachable!() };
+                if fallback {
+                    return Err("CNCjs didn't add MakerMon as a listener".into());
+                }
+                // No ack: a CNCjs release without `attach`. `open` on a port it already has open only adds the
+                // listener, so ask once more whether it's open; the list reply sends `open` (see below).
+                joining = Joining::Ack { id: u64::MAX, port, until: Instant::now() + Duration::from_secs(5), fallback: true };
+                io.emit("list", &[], None).await?;
+            }
+            p = io.next() => match p? {
+                Packet::Disconnect => return Err(format!("{} closed the connection", app.label())),
+                Packet::Ack(id, args) => {
+                    if let Joining::Ack { id: want, .. } = joining
+                        && id == want
+                    {
+                        joining = Joining::No;
+                        match args.first() {
+                            Some(Value::Null) | None => (snap.connected, t.last.error) = (true, None),
+                            Some(e) => t.last.error = Some(format!("CNCjs: {}", e["message"].as_str().or(e.as_str()).unwrap_or("couldn't attach"))),
+                        }
+                    }
+                }
+                Packet::Event(name, args) => {
+                    let a0 = args.first().cloned().unwrap_or(Value::Null);
+                    match name.as_str() {
+                        "serialport:list" if listener => {
+                            let found = port_in_use(&a0);
+                            let reopen = matches!(&joining, Joining::Ack { id: u64::MAX, fallback: true, .. });
+                            match found {
+                                None => (snap.connected, t.last.error) = (false, Some(no_machine.clone())),
+                                Some(port) if reopen => {
+                                    if let Joining::Ack { id, port: want, .. } = &mut joining
+                                        && port == *want
+                                    {
+                                        ack_id += 1;
+                                        *id = ack_id;
+                                        io.emit("open", &[json!(port), json!({})], Some(ack_id)).await?;
+                                    }
+                                }
+                                Some(port) if matches!(joining, Joining::No) && !snap.connected => match app {
+                                    App::Gsender => {
+                                        io.emit("addclient", &[json!(port)], None).await?;
+                                        (snap.connected, t.last.error) = (true, None); // gSender sends the state straight away
+                                    }
+                                    _ => {
+                                        ack_id += 1;
+                                        io.emit("attach", &[json!(port)], Some(ack_id)).await?;
+                                        joining = Joining::Ack { id: ack_id, port, until: Instant::now() + Duration::from_secs(3), fallback: false };
+                                    }
+                                },
+                                Some(_) => {}
+                            }
+                        }
+                        "serialport:open" if listener && !snap.connected => io.emit("list", &[], None).await?,
+                        "serialport:close" if listener => {
+                            (snap.connected, snap.job) = (false, None);
+                            t.last.error = Some(no_machine.clone());
+                        }
+                        "controller:state" => controller_state(&mut snap, args.get(1).unwrap_or(&Value::Null)),
+                        "sender:status" => sender_status(&mut snap, &a0),
+                        "workflow:state" => workflow_state(&mut snap, a0.as_str().unwrap_or("")),
+                        "status" if app == App::Openbuilds => snap = openbuilds(&a0, &mut total),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            }
+        }
+        t.fold(&snap, Instant::now());
+        if due(classify(&before, &t.last), &mut shown) {
+            on(t.last.clone());
+        }
+    }
+}
+
+async fn watch_http(app: App, http: &reqwest::Client, base: &reqwest::Url, t: &mut Tracker, on: &impl Fn(Status)) -> Result<Infallible, String> {
+    let url = base.join(if app == App::Ugs { "/api/v1/status/getStatus" } else { "/state" }).map_err(|e| e.to_string())?;
+    let mut shown = None;
+    loop {
+        let before = t.last.clone();
+        let r = http.get(url.clone()).timeout(Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status());
+        let v: Value = r.map_err(|e| e.to_string())?.json().await.map_err(|e| format!("not a {} pendant: {e}", app.label()))?;
+        let snap = if app == App::Ugs { ugs(&v) } else { bcnc(&v) };
+        t.last.error = (!snap.connected).then(|| format!("{} is running but has no machine connected", app.label()));
+        t.fold(&snap, Instant::now());
+        if due(classify(&before, &t.last), &mut shown) {
+            on(t.last.clone());
+        }
+        sleep(if snap.job.is_some() { HTTP_POLL } else { HTTP_IDLE_POLL }).await;
+    }
+}
+
+/// Watch a machine through its sender until the task is aborted.
+pub async fn watch(id: String, name: String, app: App, url: String, login: Login, http: reqwest::Client, on: impl Fn(Status)) {
+    let mut t = Tracker::new(id, name);
+    loop {
+        let res = match reqwest::Url::parse(&url) {
+            Err(_) => Err("the address must be a full http:// URL".to_string()),
+            Ok(base) => match app {
+                App::Ugs | App::Bcnc => watch_http(app, &http, &base, &mut t, &on).await,
+                _ => watch_socket(app, &http, &base, &login, &mut t, &on).await,
+            },
+        };
+        let Err(e) = res;
+        t.last.online = false;
+        t.last.error = Some(if e.contains("no machine") || e.starts_with("CNCjs") {
+            e
+        } else {
+            format!("can't reach {} at {url} ({e}): {}", app.label(), app.how())
+        });
+        on(t.last.clone());
+        sleep(RETRY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    fn snap(job: Option<Job>, progress: Option<f64>) -> Snap {
+        Snap { connected: true, machine: if job.is_some() { "Run" } else { "Idle" }.into(), job, progress, ..Default::default() }
+    }
+
+    #[test]
+    fn packets() {
+        assert_eq!(parse(r#"0{"sid":"a","pingInterval":25000}"#), Packet::Open(json!({"sid":"a","pingInterval":25000})));
+        assert_eq!(parse("2"), Packet::Ping);
+        assert_eq!(parse("40"), Packet::Connect);
+        assert_eq!(parse(r#"40{"sid":"x"}"#), Packet::Connect);
+        assert_eq!(parse(r#"42["workflow:state","running"]"#), Packet::Event("workflow:state".into(), vec![json!("running")]));
+        assert_eq!(parse(r#"42/,["status",{}]"#), Packet::Event("status".into(), vec![json!({})]));
+        assert_eq!(parse("437[null]"), Packet::Ack(7, vec![Value::Null]));
+        assert_eq!(parse(r#"44{"message":"jwt expired"}"#), Packet::ConnectError("jwt expired".into()));
+        assert_eq!(parse(r#"44"Not authorized""#), Packet::ConnectError("Not authorized".into()));
+        assert_eq!(event("addclient", &[json!("COM3")], None), r#"42["addclient","COM3"]"#);
+        assert_eq!(event("attach", &[json!("/dev/ttyUSB0")], Some(3)), r#"423["attach","/dev/ttyUSB0"]"#);
+    }
+
+    #[test]
+    fn picks_the_open_port() {
+        let l = json!([{"port":"COM1","inuse":false},{"port":"COM4","inuse":true}]);
+        assert_eq!(port_in_use(&l).as_deref(), Some("COM4"));
+        assert_eq!(port_in_use(&json!([{"port":"10.1.0.217","inuse":{"type":"ethernet"}}])).as_deref(), Some("10.1.0.217"));
+        assert_eq!(port_in_use(&json!([{"port":"COM1","inuse":false}])), None);
+    }
+
+    #[test]
+    fn cncjs_and_gsender_fields() {
+        let mut s = Snap::default();
+        controller_state(&mut s, &json!({"status":{"activeState":"Run","wpos":{"x":"1.000","y":"2.5","z":"-3"},"feedrate":800,"spindle":"12000"}}));
+        sender_status(&mut s, &json!({"name":"C:\\jobs\\Pedal0Flute.nc","total":200,"received":50,"remainingTime":120000}));
+        workflow_state(&mut s, "running");
+        assert_eq!((s.machine.as_str(), s.pos.as_deref(), s.feed, s.spindle), ("Run", Some("X1.000 Y2.500 Z-3.000"), Some(800.0), Some(12000.0)));
+        assert_eq!((s.file.as_deref(), s.progress, s.remaining_min, s.job), (Some("Pedal0Flute.nc"), Some(25.0), Some(2.0), Some(Job::Running)));
+    }
+
+    #[test]
+    fn ugs_bcnc_openbuilds_fields() {
+        let u = ugs(&json!({"state":"RUN","rowCount":400,"completedRowCount":100,"fileName":"/home/a/part.nc","sendDuration":5000,"sendRemainingDuration":60000,"workCoord":{"x":1,"y":2,"z":3},"feedSpeed":500.0,"spindleSpeed":0.0}));
+        assert_eq!((u.connected, u.job, u.progress, u.remaining_min, u.file.as_deref()), (true, Some(Job::Running), Some(25.0), Some(1.0), Some("part.nc")));
+        let loaded = ugs(&json!({"state":"RUN","rowCount":400,"completedRowCount":0,"sendDuration":0})); // console move, file loaded
+        assert_eq!(loaded.job, None);
+        assert!(!ugs(&json!({"state":"DISCONNECTED"})).connected);
+
+        let b = bcnc(&json!({"state":"Hold:0","wx":1.0,"wy":2.0,"wz":3.0}));
+        assert_eq!((b.connected, b.job, b.machine.as_str()), (true, Some(Job::Paused), "Hold"));
+        assert!(!bcnc(&json!({"state":"Not connected"})).connected);
+
+        let mut total = 0.0;
+        let st = |c: u8, q: u32| json!({"comms":{"connectionStatus":c,"runStatus":"Run","queue":q},"machine":{"position":{"work":{"x":0,"y":0,"z":1}},"overrides":{"realFeed":900,"realSpindle":0}}});
+        let o = openbuilds(&st(3, 300), &mut total);
+        assert_eq!((o.job, o.progress), (Some(Job::Running), Some(0.0)));
+        let o = openbuilds(&st(3, 75), &mut total);
+        assert_eq!(o.progress, Some(75.0));
+        let o = openbuilds(&st(2, 0), &mut total);
+        assert_eq!((o.connected, o.job, total), (true, None, 0.0));
+        assert!(!openbuilds(&st(0, 0), &mut total).connected);
+    }
+
+    #[test]
+    fn job_lifecycle() {
+        let t0 = Instant::now();
+        let mut t = Tracker::new("m".into(), "3030".into());
+        t.apply(&snap(None, None), t0);
+        assert_eq!(t.last.state, "idle");
+        assert_eq!(t.apply(&snap(Some(Job::Running), Some(40.0)), t0), Change::Major);
+        assert_eq!(t.last.state, "printing");
+        t.apply(&snap(Some(Job::Running), Some(100.0)), t0);
+        t.apply(&snap(None, Some(0.0)), t0); // the sender rewinds its counters as it stops
+        assert_eq!((t.last.state.as_str(), t.last.progress), ("done", Some(100.0)));
+        t.apply(&snap(None, None), t0);
+        assert_eq!(t.last.state, "done"); // sticky until the next job
+
+        t.apply(&snap(Some(Job::Running), Some(10.0)), t0);
+        t.apply(&snap(Some(Job::Paused), Some(30.0)), t0);
+        assert_eq!(t.last.state, "paused");
+        t.apply(&snap(None, Some(0.0)), t0);
+        assert_eq!(t.last.state, "cancelled");
+
+        // bCNC: no progress, so a long run finishes and a short one was just a move.
+        t.apply(&snap(Some(Job::Running), None), t0);
+        t.apply(&snap(None, None), t0 + MIN_JOB);
+        assert_eq!(t.last.state, "done");
+        t.apply(&snap(Some(Job::Running), None), t0);
+        t.apply(&snap(None, None), t0 + Duration::from_secs(2));
+        assert_eq!(t.last.state, "idle");
+
+        let mut alarm = snap(Some(Job::Running), Some(50.0));
+        alarm.machine = "Alarm".into();
+        t.apply(&snap(Some(Job::Running), Some(20.0)), t0);
+        t.apply(&alarm, t0);
+        assert_eq!(t.last.state, "alarm");
+    }
+
+    #[test]
+    fn position_only_changes_are_minor() {
+        let mut t = Tracker::new("m".into(), "3030".into());
+        let mut s = snap(Some(Job::Running), Some(10.0));
+        t.apply(&s, Instant::now());
+        s.pos = Some("X1.000 Y0.000 Z0.000".into());
+        assert_eq!(t.apply(&s, Instant::now()), Change::Minor);
+        assert_eq!(t.apply(&s, Instant::now()), Change::None);
+    }
+
+    /// A fake gSender in remote mode: MakerMon may only ask for the port list and to be added as a client.
+    #[tokio::test]
+    async fn gsender_listens_without_sending_commands() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut ws = accept_async(s).await.unwrap();
+            let mut got = vec![];
+            ws.send(Message::text(r#"0{"sid":"s","pingInterval":25000,"pingTimeout":60000}"#)).await.unwrap();
+            while let Some(Ok(Message::Text(m))) = ws.next().await {
+                let m = m.to_string();
+                got.push(m.clone());
+                match parse(&m) {
+                    Packet::Connect => ws.send(Message::text(r#"40{"sid":"x"}"#)).await.unwrap(),
+                    Packet::Event(n, _) if n == "list" => {
+                        ws.send(Message::text(r#"42["serialport:list",[{"port":"COM1","inuse":false},{"port":"COM4","inuse":true}]]"#)).await.unwrap();
+                    }
+                    Packet::Event(n, _) if n == "addclient" => {
+                        for e in [
+                            r#"42["controller:state","Grbl",{"status":{"activeState":"Run","wpos":{"x":"1","y":"2","z":"3"}}}]"#,
+                            r#"42["sender:status",{"name":"part.nc","total":100,"received":40,"remainingTime":60000}]"#,
+                            r#"42["workflow:state","running"]"#,
+                        ] {
+                            ws.send(Message::text(e)).await.unwrap();
+                        }
+                        ws.send(Message::text("2")).await.unwrap(); // server ping: expects "3"
+                    }
+                    _ if m == "3" => return (got, ws), // keep the socket open while the test reads the status
+                    _ => {}
+                }
+            }
+            panic!("client went away");
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch("g".into(), "3030".into(), App::Gsender, format!("http://127.0.0.1:{port}"), None, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let (got, _ws) = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        let mut last = None;
+        while let Ok(Some(s)) = timeout(Duration::from_millis(200), rx.recv()).await {
+            last = Some(s);
+        }
+        task.abort();
+        assert_eq!(got, ["40", r#"42["list"]"#, r#"42["addclient","COM4"]"#, "3"]);
+        let s = last.unwrap();
+        assert_eq!((s.online, s.state.as_str(), s.file.as_deref(), s.progress, s.pos.as_deref()), (true, "printing", Some("part.nc"), Some(40.0), Some("X1.000 Y2.000 Z3.000")));
+    }
+
+    /// A fake CNCjs 1.14 (no `attach`): `open` goes out only for the port it reports open.
+    #[tokio::test]
+    async fn cncjs_falls_back_to_open_only_on_an_open_port() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // POST /api/signin, then the socket.io 2 WebSocket.
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("POST /api/signin"));
+            let body = r#"{"enabled":false,"token":"T","name":""}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await.unwrap();
+            drop(s);
+            let (s, _) = l.accept().await.unwrap();
+            let mut ws = accept_async(s).await.unwrap();
+            ws.send(Message::text(r#"0{"sid":"s","pingInterval":25000}"#)).await.unwrap();
+            ws.send(Message::text("40")).await.unwrap(); // socket.io 2 joins the default namespace itself
+            let mut got = vec![];
+            while let Some(Ok(Message::Text(m))) = ws.next().await {
+                let m = m.to_string();
+                got.push(m.clone());
+                match parse(&m) {
+                    Packet::Event(n, _) if n == "list" => {
+                        ws.send(Message::text(r#"42["serialport:list",[{"port":"/dev/ttyACM0","inuse":true}]]"#)).await.unwrap();
+                    }
+                    Packet::Event(n, _) if n == "attach" => {} // old CNCjs: no such handler, no ack
+                    Packet::Event(n, a) if n == "open" => {
+                        assert_eq!(a, vec![json!("/dev/ttyACM0"), json!({})]);
+                        let id = m[2..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+                        ws.send(Message::text(format!("43{id}[null]"))).await.unwrap();
+                        ws.send(Message::text(r#"42["workflow:state","idle"]"#)).await.unwrap();
+                        return (got, ws);
+                    }
+                    _ => {}
+                }
+            }
+            panic!("client went away");
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch("c".into(), "cnc".into(), App::Cncjs, format!("http://127.0.0.1:{port}"), None, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let (got, _ws) = timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
+        let mut last = None;
+        while let Ok(Some(s)) = timeout(Duration::from_millis(300), rx.recv()).await {
+            last = Some(s);
+        }
+        task.abort();
+        let names: Vec<_> = got.iter().filter_map(|m| match parse(m) { Packet::Event(n, _) => Some(n), _ => None }).collect();
+        assert_eq!(names, ["list", "attach", "list", "open"]);
+        let s = last.unwrap();
+        assert_eq!((s.online, s.error), (true, None));
+    }
+
+    #[tokio::test]
+    async fn ugs_pendant_is_polled() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await.unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/v1/status/getStatus"));
+                let body = r#"{"state":"HOLD","rowCount":10,"completedRowCount":5,"fileName":"a.nc","sendDuration":1,"workCoord":{"x":0,"y":0,"z":0}}"#;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await.unwrap();
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch("u".into(), "cnc".into(), App::Ugs, format!("http://127.0.0.1:{port}"), None, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let s = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        task.abort();
+        assert_eq!((s.online, s.state.as_str(), s.progress, s.file.as_deref()), (true, "paused", Some(50.0), Some("a.nc")));
+    }
+}

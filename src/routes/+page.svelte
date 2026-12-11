@@ -4,12 +4,15 @@
   import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
 
-  type Kind = 'bambu' | 'moonraker' | 'grbl';
+  type Kind = 'bambu' | 'moonraker' | 'grbl' | 'sender';
+  /** CNC sender apps MakerMon can watch a machine through (senders.rs). */
+  type App = 'gsender' | 'cncjs' | 'ugs' | 'openbuilds' | 'bcnc';
   /** The extra camera every machine can have. */
   type Cam = { kind: 'onvif' | 'rtsp' | 'http'; url: string; user: string; photos: boolean };
   type Device = {
     kind: Kind; id: string; name: string; host?: string; serial?: string; url?: string;
     port?: number; udp?: boolean; camera_url?: string | null; fluidnc?: boolean; cam?: Cam | null;
+    app?: App; user?: string | null;
   };
   type Status = {
     id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
@@ -17,7 +20,7 @@
     pos?: string; feed?: number; spindle?: number;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
-  type Form = { kind: Kind | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; secret: string; port: number; udp: boolean; camera_url: string };
+  type Form = { kind: Kind | App | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; user: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
     ['vesper', 'Vesper'], ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
@@ -164,8 +167,8 @@
 
   // ---------- cameras ----------
 
-  /** The machine's own camera (printers; a CNC only with a camera URL). */
-  const builtin = (d: Device) => d.kind !== 'grbl' || !!d.camera_url;
+  /** The machine's own camera (printers; a direct CNC only with a camera URL; through a sender, only the extra one). */
+  const builtin = (d: Device) => d.kind === 'bambu' || d.kind === 'moonraker' || !!d.camera_url;
   const hasCamera = (d: Device) => builtin(d) || !!d.cam;
   /** Stream id of the extra camera when it's shown beside the machine's own. */
   const extraId = (d: Device) => `${d.id}#2`;
@@ -263,7 +266,7 @@
 
   function open(d: Device) {
     selected = d.id; log = []; confirming = null;
-    feed = d.kind === 'grbl' ? 1000 : 3000;
+    feed = cnc(d) ? 1000 : 3000;
     loadShops();
     if (hasCamera(d) && !(d.id in cams)) (d.kind === 'moonraker' && builtin(d) ? startRtc : startCam)(d.id);
     if (builtin(d) && d.cam && !(extraId(d) in cams)) startCam(extraId(d));
@@ -462,6 +465,28 @@
   // Default port per CNC preset. Genmitsu's ESP32 Wi-Fi controller takes GRBL over TCP on 10086, not telnet's 23.
   const cncPort: Partial<Record<Form['kind'], number>> = { fluidnc: 23, grbl: 23, genmitsu: 10086 };
   const isCnc = (k: Form['kind']) => k in cncPort;
+  // Each sender's remote / pendant server: default port, and how to switch it on.
+  const SENDERS: Record<App, { label: string; tag: string; port: number; how: string }> = {
+    gsender: { label: 'gSender', tag: 'GSENDER', port: 8000, how: 'In gSender turn on Remote Mode (Settings) and use the address it shows.' },
+    cncjs: { label: 'CNCjs', tag: 'CNCJS', port: 8000, how: 'Start CNCjs with --allow-remote-access, or run MakerMon on the same PC (127.0.0.1:8000).' },
+    ugs: { label: 'Universal Gcode Sender', tag: 'UGS', port: 8080, how: 'Start the web pendant in UGS. Port 8080 unless you changed it.' },
+    openbuilds: { label: 'OpenBuilds CONTROL', tag: 'OPENBUILDS', port: 3000, how: 'Always on, port 3000. Allow it through the PC\'s firewall.' },
+    bcnc: { label: 'bCNC', tag: 'BCNC', port: 8080, how: 'Start the bCNC pendant and turn off pendant local-only. bCNC reports no progress, so jobs show running without a percentage.' },
+  };
+  const isSender = (k: string): k is App => k in SENDERS;
+  /** A CNC, direct or through its sender. */
+  const cnc = (d: Device) => d.kind === 'grbl' || d.kind === 'sender';
+  const senderName = (d: Device) => (d.app ? SENDERS[d.app].label : 'the sender');
+  /** "192.168.1.20" → "http://192.168.1.20:8000": a bare address gets http:// and the sender's default port. */
+  function senderUrl(u: string, port: number) {
+    let x = u.trim().replace(/\/+$/, '');
+    if (!x) return x;
+    if (!/^[a-z]+:\/\//i.test(x)) x = `http://${x}`;
+    if (!/^[a-z]+:\/\/[^/]*:\d+/i.test(x)) {
+      try { const url = new URL(x); url.port = String(port); x = url.origin; } catch { /* the backend says what's wrong */ }
+    }
+    return x;
+  }
   /** Change the type; a CNC port still on another preset's default follows the new one, a typed-in port stays. */
   function setKind(k: Form['kind']) {
     if (cncPort[k] && Object.values(cncPort).includes(form.port)) form.port = cncPort[k];
@@ -470,7 +495,7 @@
 
   // No type preselected when adding by hand: a preset Bambu type had people adding a CNC asked for a LAN access code.
   function blankForm(f?: Found): Form {
-    return { kind: f?.kind ?? '', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', secret: '', port: 23, udp: false, camera_url: '' };
+    return { kind: f?.kind ?? '', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', user: '', secret: '', port: 23, udp: false, camera_url: '' };
   }
 
   // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
@@ -482,13 +507,16 @@
   const isKnown = (f: Found) => devices.some((d) => keyOf(d) === keyOf(f));
   function openAdd(f?: Found) { form = blankForm(f); adding = f && isKnown(f) ? 'known' : 'new'; }
   function openEdit(d: Device) {
-    const kind: Form['kind'] = d.kind !== 'grbl' ? d.kind : d.fluidnc ? 'fluidnc' : d.port === cncPort.genmitsu && !d.udp ? 'genmitsu' : 'grbl';
-    form = { kind, name: d.name, host: d.host ?? '', serial: d.serial ?? '', url: d.url ?? '', secret: '', port: d.port ?? 23, udp: !!d.udp, camera_url: d.camera_url ?? '' };
+    const kind: Form['kind'] = d.kind === 'sender' ? d.app ?? 'gsender'
+      : d.kind !== 'grbl' ? d.kind : d.fluidnc ? 'fluidnc' : d.port === cncPort.genmitsu && !d.udp ? 'genmitsu' : 'grbl';
+    form = { kind, name: d.name, host: d.host ?? '', serial: d.serial ?? '', url: d.url ?? '', user: d.user ?? '', secret: '', port: d.port ?? 23, udp: !!d.udp, camera_url: d.camera_url ?? '' };
     editId = d.id;
     adding = 'edit';
   }
-  /** Editing can move a CNC between FluidNC / Genmitsu / GRBL (the same machine kind underneath), not change printer type. */
-  const locked = (k: Form['kind']) => adding === 'edit' && (isCnc(form.kind) ? !isCnc(k) : k !== form.kind);
+  /** Editing can move a CNC between FluidNC / Genmitsu / GRBL, or between senders (the same machine kind underneath),
+   *  not change the machine's kind. */
+  const group = (k: Form['kind']) => (isSender(k) ? 'sender' : isCnc(k) ? 'grbl' : k);
+  const locked = (k: Form['kind']) => adding === 'edit' && group(k) !== group(form.kind);
   function modal(d: HTMLDialogElement) { d.showModal(); } // native modal: Esc closes, focus is trapped
 
   async function save() {
@@ -496,6 +524,8 @@
     if (!f.kind) return;
     const device =
       f.kind === 'bambu' ? { kind: 'bambu', id: '', name: f.name || 'P1S', host: f.host.trim(), serial: f.serial.trim() }
+      : isSender(f.kind)
+        ? { kind: 'sender', id: '', name: f.name || 'CNC', app: f.kind, url: senderUrl(f.url, SENDERS[f.kind].port), user: f.kind === 'cncjs' ? f.user.trim() || null : null }
       : isCnc(f.kind)
         ? { kind: 'grbl', id: '', name: f.name || (f.kind === 'fluidnc' ? 'FluidNC' : f.kind === 'genmitsu' ? 'Genmitsu' : 'CNC'), host: f.host.trim(), port: Number(f.port),
             udp: f.kind === 'grbl' && f.udp, camera_url: f.camera_url.trim() || null, fluidnc: f.kind === 'fluidnc' }
@@ -605,12 +635,13 @@
 
   const deg = (v?: number) => (v == null ? '---' : Math.round(v) + '°');
   const eta = (m: number) => `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`;
-  const where = (d: Device) => (d.kind === 'moonraker' ? d.url : d.kind === 'grbl' ? `${d.host}:${d.port}${d.udp ? '/udp' : ''}` : d.host);
-  const kindLabel = { bambu: 'BAMBU', moonraker: 'KLIPPER', grbl: 'GRBL' } as const;
-  const kindOf = (d: { kind: Kind; fluidnc?: boolean }) => (d.kind === 'grbl' && d.fluidnc ? 'FLUIDNC' : kindLabel[d.kind]);
+  const where = (d: Device) => (d.kind === 'moonraker' || d.kind === 'sender' ? d.url : d.kind === 'grbl' ? `${d.host}:${d.port}${d.udp ? '/udp' : ''}` : d.host);
+  const kindLabel = { bambu: 'BAMBU', moonraker: 'KLIPPER', grbl: 'GRBL', sender: 'SENDER' } as const;
+  const kindOf = (d: { kind: Kind; fluidnc?: boolean; app?: App }) =>
+    d.kind === 'grbl' && d.fluidnc ? 'FLUIDNC' : d.kind === 'sender' && d.app ? SENDERS[d.app].tag : kindLabel[d.kind];
   const stateOf = (s?: Status) => (!s ? 'connecting' : !s.online ? (s.state ? 'offline' : 'connecting') : s.state || 'connecting');
   // A CNC job reuses the printer states; just say "running" instead of "printing".
-  const label = (d: Device, st: string) => (d.kind === 'grbl' && st === 'printing' ? 'running' : st);
+  const label = (d: Device, st: string) => (cnc(d) && st === 'printing' ? 'running' : st);
 
   // ---------- digital rain (themes with --rain: 1, off for reduced motion) ----------
 
@@ -673,7 +704,7 @@
     {:else if img}
       <img src={img} alt="{d.name} camera" />
     {:else}
-      <div class="placeholder" style="--icon: url({d.kind === 'grbl' ? '/grbl.svg' : '/printer.svg'})"></div>
+      <div class="placeholder" style="--icon: url({cnc(d) ? '/grbl.svg' : '/printer.svg'})"></div>
     {/if}
     <span class="badge state {st}">{label(d, st)}</span>
     {#if d.id in cams}<span class="badge live">● LIVE</span>{/if}
@@ -688,7 +719,7 @@
         <dt>PROG</dt><dd>{Math.round(s?.progress ?? 0)}%{#if s?.layer}<span class="dim"> · L{s.layer}</span>{/if}</dd>
         {#if s?.remaining_min != null}<dt>ETA</dt><dd>{eta(s.remaining_min)}</dd>{/if}
       {/if}
-      {#if d.kind === 'grbl'}
+      {#if cnc(d)}
         <dt>POS</dt><dd>{s?.pos ?? '---'}</dd>
         <dt>F/S</dt><dd>{s?.feed != null ? Math.round(s.feed) : '---'} / {s?.spindle != null ? Math.round(s.spindle) : '---'}</dd>
       {:else}
@@ -814,7 +845,7 @@
             </div>
           {/each}
           <form class="btns" onsubmit={async (e) => { e.preventDefault(); if (await saveShop(d.id, { tasks: [...shop.tasks, { name: newTask.name.trim(), every: Number(newTask.every), last: shop.hours }] })) newTask.name = ''; }}>
-            <input bind:value={newTask.name} placeholder={d.kind === 'grbl' ? 'check router brushes' : 'lube rails / swap nozzle'} aria-label="Maintenance task" required style="flex: 1; width: auto" />
+            <input bind:value={newTask.name} placeholder={cnc(d) ? 'check router brushes' : 'lube rails / swap nozzle'} aria-label="Maintenance task" required style="flex: 1; width: auto" />
             <span class="dim">every</span><input type="number" min="0.1" step="0.1" bind:value={newTask.every} aria-label="Interval in hours" required /><span class="dim">h</span>
             <button>[ + add ]</button>
           </form>
@@ -845,6 +876,15 @@
         </section>
         </div>
 
+        {#if d.kind === 'sender'}
+        <div class="controls">
+          <section class="panel">
+            <h2>// job</h2>
+            <p>Watch only: run, pause and stop this machine from {senderName(d)}.</p>
+            <p class="dim">MakerMon listens to {senderName(d)} and never sends the machine anything, so {senderName(d)} keeps the controller's one connection.</p>
+          </section>
+        </div>
+        {:else}
         <fieldset class="controls" disabled={!online}>
           <section class="panel">
             <div class="title"><h2>// job</h2>{#if !online}<span class="warn">offline: controls disabled</span>{/if}</div>
@@ -981,6 +1021,7 @@
 </span>{:else}<span class="dim">no commands sent</span>{/each}</pre>
           </section>
         </fieldset>
+        {/if}
       </div>
     </div>
   {:else if tab === 'dash'}
@@ -1199,7 +1240,12 @@
               <option value="bambu" disabled={locked('bambu')}>Bambu Lab (LAN mode)</option>
               <option value="moonraker" disabled={locked('moonraker')}>Klipper / Moonraker (Snapmaker U1, Fluidd)</option>
             </optgroup>
-            <optgroup label="CNC">
+            <optgroup label="CNC: through its sender (recommended)">
+              {#each Object.entries(SENDERS) as [v, a]}
+                <option value={v} disabled={locked(v as App)}>{a.label}</option>
+              {/each}
+            </optgroup>
+            <optgroup label="CNC: straight to the controller">
               <option value="fluidnc" disabled={locked('fluidnc')}>FluidNC (WiFi / Ethernet)</option>
               <option value="genmitsu" disabled={locked('genmitsu')}>Genmitsu ESP32 Wi-Fi (GRBL, port 10086)</option>
               <option value="grbl" disabled={locked('grbl')}>GRBL 1.1 (grblHAL, ESP3D, other network bridges)</option>
@@ -1207,13 +1253,24 @@
           </select>
         </label>
         {#if form.kind}
-          <label>name <input bind:value={form.name} placeholder={isCnc(form.kind) ? 'workshop-router' : 'workshop-p1s'} /></label>
+          <label>name <input bind:value={form.name} placeholder={isCnc(form.kind) || isSender(form.kind) ? 'workshop-router' : 'workshop-p1s'} /></label>
         {/if}
         {#if form.kind === 'bambu'}
           <label>ip <input bind:value={form.host} placeholder="192.168.1.50" required /></label>
           <label>serial <input bind:value={form.serial} required /></label>
           <label>lan access code <input type="password" bind:value={form.secret} required={adding !== 'edit'} placeholder={adding === 'edit' ? 'unchanged' : ''} autocomplete="off" /></label>
           <p class="dim">printer: Settings → Network → LAN Only / access code</p>
+        {:else if isSender(form.kind)}
+          {@const a = SENDERS[form.kind]}
+          <label>{a.label} address <span class="dim">(the PC it runs on)</span>
+            <input bind:value={form.url} placeholder="192.168.1.20:{a.port}" required />
+          </label>
+          <p class="dim">{a.how}</p>
+          {#if form.kind === 'cncjs'}
+            <label>user <span class="dim">(only if CNCjs has users set up)</span> <input bind:value={form.user} autocomplete="off" /></label>
+            <label>password <input type="password" bind:value={form.secret} placeholder={adding === 'edit' ? 'unchanged' : ''} autocomplete="off" /></label>
+          {/if}
+          <p class="dim">MakerMon only listens to {a.label}: it shows the job, position and progress and never sends the machine anything. Add a camera on the machine's page.</p>
         {:else if isCnc(form.kind)}
           <label>host <input bind:value={form.host} placeholder={form.kind === 'fluidnc' ? 'fluidnc.local or 192.168.1.70' : '192.168.1.70'} required /></label>
           <label>port <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
@@ -1232,7 +1289,7 @@
           <label>camera snapshot url <span class="dim">(optional, any IP cam JPEG endpoint; RTSP / ONVIF cameras: add them on the machine's page)</span>
             <input bind:value={form.camera_url} placeholder="http://192.168.1.80/snapshot.jpg" />
           </label>
-          <p class="dim">status queries only, so it can watch a job gSender is running if the bridge allows a 2nd client.</p>
+          <p class="warn">Most Wi-Fi GRBL controllers take one connection: while MakerMon is connected, gSender or UGS can't connect (and the other way round). If you run jobs from a sender, add the machine through the sender instead.</p>
         {:else if form.kind === 'moonraker'}
           <label>moonraker url <input bind:value={form.url} placeholder="http://192.168.1.60:7125" required /></label>
           <label>api key <span class="dim">(optional)</span> <input type="password" bind:value={form.secret} placeholder={adding === 'edit' ? 'unchanged' : ''} autocomplete="off" /></label>

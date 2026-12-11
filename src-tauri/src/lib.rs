@@ -3,6 +3,7 @@ mod codes;
 mod discover;
 mod notifiers;
 mod printers;
+mod senders;
 mod projects;
 mod shop;
 mod tray;
@@ -58,32 +59,45 @@ pub enum Device {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cam: Option<cams::Cam>,
     },
+    /// A CNC watched through the sender app that drives it (gSender, CNCjs, UGS…). GRBL controllers take one
+    /// connection, so this is how to see a job without taking the machine from the sender. Watch only.
+    Sender {
+        id: String,
+        name: String,
+        app: senders::App,
+        url: String,
+        /// CNCjs sign-in name, when it has users set up. The password is in the credential store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cam: Option<cams::Cam>,
+    },
 }
 impl Device {
     fn id(&self) -> &str {
         match self {
-            Self::Bambu { id, .. } | Self::Moonraker { id, .. } | Self::Grbl { id, .. } => id,
+            Self::Bambu { id, .. } | Self::Moonraker { id, .. } | Self::Grbl { id, .. } | Self::Sender { id, .. } => id,
         }
     }
     fn name(&self) -> &str {
         match self {
-            Self::Bambu { name, .. } | Self::Moonraker { name, .. } | Self::Grbl { name, .. } => name,
+            Self::Bambu { name, .. } | Self::Moonraker { name, .. } | Self::Grbl { name, .. } | Self::Sender { name, .. } => name,
         }
     }
     /// The extra (RTSP/ONVIF/HTTP) camera.
     fn cam(&self) -> Option<&cams::Cam> {
         match self {
-            Self::Bambu { cam, .. } | Self::Moonraker { cam, .. } | Self::Grbl { cam, .. } => cam.as_ref(),
+            Self::Bambu { cam, .. } | Self::Moonraker { cam, .. } | Self::Grbl { cam, .. } | Self::Sender { cam, .. } => cam.as_ref(),
         }
     }
     fn cam_mut(&mut self) -> &mut Option<cams::Cam> {
         match self {
-            Self::Bambu { cam, .. } | Self::Moonraker { cam, .. } | Self::Grbl { cam, .. } => cam,
+            Self::Bambu { cam, .. } | Self::Moonraker { cam, .. } | Self::Grbl { cam, .. } | Self::Sender { cam, .. } => cam,
         }
     }
-    /// Has a camera of its own (printers do; a CNC only with a camera URL).
+    /// Has a camera of its own (printers do; a CNC only with a camera URL; a sender's machine only the extra one).
     fn builtin_cam(&self) -> bool {
-        !matches!(self, Self::Grbl { camera_url: None, .. })
+        !matches!(self, Self::Grbl { camera_url: None, .. } | Self::Sender { .. })
     }
 }
 
@@ -425,6 +439,10 @@ fn start(app: &AppHandle, d: Device) {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             app.state::<Mon>().ctl.lock().unwrap().insert(id.clone(), Ctl::Grbl(tx));
             spawn(printers::grbl(id, name, host, port, udp, rx, on))
+        }
+        Device::Sender { id, name, app: kind, url, user, .. } => {
+            let login = user.map(|u| (u, get_secret(&device_key(&id)).unwrap_or_default()));
+            spawn(senders::watch(id, name, kind, url, login, app.state::<Mon>().http.clone(), on))
         }
     };
     app.state::<Mon>().tasks.lock().unwrap().insert(id, task);
@@ -921,6 +939,13 @@ fn check_device(device: &mut Device, has_secret: bool) -> Result<(), String> {
                 reqwest::Url::parse(u).map_err(|_| "Camera URL must be a full http:// snapshot URL")?;
             }
         }
+        Device::Sender { app, url, user, .. } => {
+            *url = url.trim().trim_end_matches('/').to_string();
+            if !url.starts_with("http://") || reqwest::Url::parse(url).map_or(true, |u| u.host_str().is_none()) {
+                return Err(format!("{} needs its address, e.g. http://192.168.1.20:8000", app.label()));
+            }
+            *user = user.take().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        }
     }
     if let Some(c) = device.cam() {
         cams::validate(c)?;
@@ -934,7 +959,7 @@ fn add_device(app: AppHandle, mut device: Device, secret: Option<String>) -> Res
     check_device(&mut device, secret.is_some())?;
     let new_id = format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     match &mut device {
-        Device::Bambu { id, .. } | Device::Moonraker { id, .. } | Device::Grbl { id, .. } => *id = new_id.clone(),
+        Device::Bambu { id, .. } | Device::Moonraker { id, .. } | Device::Grbl { id, .. } | Device::Sender { id, .. } => *id = new_id.clone(),
     }
     set_secret(&device_key(&new_id), secret.as_deref())?;
     app.state::<Mon>().devices.lock().unwrap().push(device.clone());
@@ -1031,7 +1056,7 @@ async fn camera(app: &AppHandle, id: &str, live: bool, on_frame: impl FnMut(Vec<
         Device::Grbl { camera_url: Some(u), .. } => {
             printers::http_camera(&mon.http, reqwest::Url::parse(&u).map_err(|e| e.to_string())?, printers::GENTLE_SNAPSHOTS, on_frame).await
         }
-        Device::Grbl { camera_url: None, .. } => Err("no camera".into()),
+        Device::Grbl { camera_url: None, .. } | Device::Sender { .. } => Err("no camera".into()),
     }
 }
 
@@ -1169,12 +1194,16 @@ async fn control(app: AppHandle, id: String, action: printers::Action) -> Result
     if !st.online {
         return Err("device is offline".into()); // don't queue commands to replay on reconnect
     }
+    if let Device::Sender { app, .. } = &dev {
+        return Err(format!("Control it from {}: MakerMon only watches machines a sender runs", app.label()));
+    }
     printers::check(&action, &st.state)?;
     match dev {
         Device::Moonraker { url, .. } => {
             let key = get_secret(&device_key(&id));
             printers::moonraker_control(&mon.http, &url, key.as_deref(), &action).await
         }
+        Device::Sender { .. } => Err("watch only".into()),
         Device::Bambu { .. } | Device::Grbl { .. } => match mon.ctl.lock().unwrap().get(&id).ok_or("not connected")? {
             Ctl::Bambu { client, serial } => printers::bambu_send(client, serial, &action),
             Ctl::Grbl(tx) => tx.send(printers::grbl_bytes(&action)?).map_err(|_| "not connected".into()),
@@ -1586,6 +1615,17 @@ mod tests {
         assert!(matches!(&k, Device::Moonraker { url, .. } if url == "http://10.1.0.9:7125"));
         let mut bad = Device::Moonraker { id: "k".into(), name: "U1".into(), url: "10.1.0.9".into(), cam: None };
         assert!(check_device(&mut bad, false).is_err());
+        let sender = |url: &str, user: Option<&str>| Device::Sender {
+            id: "s".into(), name: "3030".into(), app: super::senders::App::Cncjs, url: url.into(), user: user.map(Into::into), cam: None,
+        };
+        let mut s = sender(" http://10.1.0.20:8000/ ", Some("  "));
+        assert!(check_device(&mut s, false).is_ok());
+        assert!(matches!(&s, Device::Sender { url, user: None, .. } if url == "http://10.1.0.20:8000"));
+        assert!(check_device(&mut sender("10.1.0.20:8000", None), false).is_err());
+        assert!(check_device(&mut sender("http://", None), false).is_err());
+        // devices.json shape the UI sends
+        let d: Device = serde_json::from_str(r#"{"kind":"sender","id":"","name":"3030","app":"gsender","url":"http://10.1.0.20:8000"}"#).unwrap();
+        assert!(matches!(d, Device::Sender { app: super::senders::App::Gsender, user: None, .. }));
     }
 
     #[test]

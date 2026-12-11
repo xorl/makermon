@@ -69,6 +69,10 @@ pub enum Device {
         /// CNCjs sign-in name, when it has users set up. The password is in the credential store.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+        /// The machine's port as the sender names it (gSender: the controller's IP for Wi-Fi / Ethernet), for a
+        /// machine the sender's port list doesn't show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cam: Option<cams::Cam>,
     },
@@ -440,9 +444,10 @@ fn start(app: &AppHandle, d: Device) {
             app.state::<Mon>().ctl.lock().unwrap().insert(id.clone(), Ctl::Grbl(tx));
             spawn(printers::grbl(id, name, host, port, udp, rx, on))
         }
-        Device::Sender { id, name, app: kind, url, user, .. } => {
+        Device::Sender { id, name, app: kind, url, user, machine, .. } => {
             let login = user.map(|u| (u, get_secret(&device_key(&id)).unwrap_or_default()));
-            spawn(senders::watch(id, name, kind, url, login, app.state::<Mon>().http.clone(), on))
+            let target = senders::Target { app: kind, url, login, machine };
+            spawn(senders::watch(id, name, target, app.state::<Mon>().http.clone(), on))
         }
     };
     app.state::<Mon>().tasks.lock().unwrap().insert(id, task);
@@ -939,12 +944,13 @@ fn check_device(device: &mut Device, has_secret: bool) -> Result<(), String> {
                 reqwest::Url::parse(u).map_err(|_| "Camera URL must be a full http:// snapshot URL")?;
             }
         }
-        Device::Sender { app, url, user, .. } => {
+        Device::Sender { app, url, user, machine, .. } => {
             *url = url.trim().trim_end_matches('/').to_string();
             if !url.starts_with("http://") || reqwest::Url::parse(url).map_or(true, |u| u.host_str().is_none()) {
                 return Err(format!("{} needs its address, e.g. http://192.168.1.20:8000", app.label()));
             }
             *user = user.take().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+            *machine = machine.take().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
         }
     }
     if let Some(c) = device.cam() {
@@ -1000,6 +1006,20 @@ fn update_device(app: AppHandle, mut device: Device, secret: Option<String>) -> 
     start(&app, device.clone());
     tray::refresh(&app);
     Ok(device)
+}
+
+/// Reconnect now instead of waiting for the next retry (the error's [ retry ] button). Only the status
+/// connection restarts; a camera feed carries on.
+#[tauri::command]
+fn retry_device(app: AppHandle, id: String) -> Result<(), String> {
+    let mon = app.state::<Mon>();
+    let dev = mon.devices.lock().unwrap().iter().find(|d| d.id() == id).cloned().ok_or("unknown device")?;
+    if let Some(t) = mon.tasks.lock().unwrap().remove(&id) {
+        t.abort();
+    }
+    mon.ctl.lock().unwrap().remove(&id);
+    start(&app, dev);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1568,7 +1588,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            list_devices, statuses, add_device, update_device, remove_device, discover,
+            list_devices, statuses, add_device, update_device, retry_device, remove_device, discover,
             control, snapshot, camera_start, camera_stop, webrtc_signal, test_notify, notifier_kinds, notify_errors, save_notifier, remove_notifier, test_notifier,
             get_settings, set_settings, get_shop, set_shop, test_plug, update_info, open_release, check_now, history, clear_history, export_history,
             set_camera, find_cameras, ffmpeg_available, projects, save_project, remove_project, sheet_script, link_sheet
@@ -1616,11 +1636,11 @@ mod tests {
         let mut bad = Device::Moonraker { id: "k".into(), name: "U1".into(), url: "10.1.0.9".into(), cam: None };
         assert!(check_device(&mut bad, false).is_err());
         let sender = |url: &str, user: Option<&str>| Device::Sender {
-            id: "s".into(), name: "3030".into(), app: super::senders::App::Cncjs, url: url.into(), user: user.map(Into::into), cam: None,
+            id: "s".into(), name: "3030".into(), app: super::senders::App::Cncjs, url: url.into(), user: user.map(Into::into), machine: Some(" 10.1.0.217 ".into()), cam: None,
         };
         let mut s = sender(" http://10.1.0.20:8000/ ", Some("  "));
         assert!(check_device(&mut s, false).is_ok());
-        assert!(matches!(&s, Device::Sender { url, user: None, .. } if url == "http://10.1.0.20:8000"));
+        assert!(matches!(&s, Device::Sender { url, user: None, machine: Some(m), .. } if url == "http://10.1.0.20:8000" && m == "10.1.0.217"));
         assert!(check_device(&mut sender("10.1.0.20:8000", None), false).is_err());
         assert!(check_device(&mut sender("http://", None), false).is_err());
         // devices.json shape the UI sends

@@ -9,6 +9,9 @@
 //!
 //! Protocols, from each project's public source:
 //! - gSender (socket.io 4, remote mode): `list` → `serialport:list`, then `addclient <port>` for the port in use.
+//!   A Wi-Fi / Ethernet machine is named by its IP and never shows as in use there (gSender looks it up by
+//!   object, and empties its network list when a client connects), so the user can give that name; `addclient`
+//!   on a port gSender doesn't have open does nothing. Joined once gSender sends the machine state.
 //! - CNCjs (socket.io 2, JWT): `POST /api/signin`, then `attach <port>`; releases before `attach` existed get
 //!   `open <port>`, sent only for a port the list says is open (CNCjs then just adds the listener).
 //! - Both then push `controller:state`, `sender:status` (file, lines sent, time left) and `workflow:state`.
@@ -61,9 +64,9 @@ impl App {
 const HTTP_POLL: Duration = Duration::from_secs(1);
 const HTTP_IDLE_POLL: Duration = Duration::from_secs(3);
 /// Socket senders push often (OpenBuilds every 100 ms): position-only updates reach the UI at most this often.
-const MINOR_EVERY: Duration = Duration::from_secs(1);
-/// While the sender has no machine connected, ask again this often (`list` only enumerates ports).
-const RELIST: Duration = Duration::from_secs(5);
+const MINOR_EVERY: Duration = Duration::from_millis(500);
+/// Until the sender's machine is joined, ask again this often (`list` only enumerates the PC's ports).
+const RELIST: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(5);
 
 // ---------- what a sender reports, made uniform ----------
@@ -450,6 +453,16 @@ impl Sio {
 /// A CNCjs user name and password, for a CNCjs that has users set up.
 pub type Login = Option<(String, String)>;
 
+/// Where to watch a machine: its sender, and how to find the machine in it.
+pub struct Target {
+    pub app: App,
+    pub url: String,
+    pub login: Login,
+    /// The machine's port as the sender names it (gSender: the controller's IP for Wi-Fi / Ethernet, or COM3),
+    /// for when the sender's port list doesn't show it.
+    pub machine: Option<String>,
+}
+
 async fn cncjs_token(http: &reqwest::Client, base: &reqwest::Url, login: &Login) -> Result<String, String> {
     let body = match login {
         Some((user, pass)) => json!({ "name": user, "password": pass }),
@@ -464,9 +477,10 @@ async fn cncjs_token(http: &reqwest::Client, base: &reqwest::Url, login: &Login)
     v["token"].as_str().map(String::from).ok_or_else(|| "CNCjs sent no token".into())
 }
 
-/// Pick the port the sender has open: gSender marks network controllers with an object, serial ones with true.
-pub fn port_in_use(list: &Value) -> Option<String> {
-    list.as_array()?.iter().find_map(|p| {
+/// Pick the port the sender has open, from every list it sends (gSender: recognized, other and network ports).
+/// Network controllers may be marked with an object, serial ones with true.
+pub fn port_in_use(lists: &[Value]) -> Option<String> {
+    lists.iter().filter_map(Value::as_array).flatten().find_map(|p| {
         let used = match &p["inuse"] {
             Value::Bool(b) => *b,
             Value::Null => false,
@@ -483,9 +497,10 @@ enum Joining {
     Ack { id: u64, port: String, until: Instant, fallback: bool },
 }
 
-async fn watch_socket(app: App, http: &reqwest::Client, base: &reqwest::Url, login: &Login, t: &mut Tracker, on: &impl Fn(Status)) -> Result<Infallible, String> {
+async fn watch_socket(target: &Target, http: &reqwest::Client, base: &reqwest::Url, t: &mut Tracker, on: &impl Fn(Status)) -> Result<Infallible, String> {
+    let app = target.app;
     let token = match app {
-        App::Cncjs => Some(cncjs_token(http, base, login).await?),
+        App::Cncjs => Some(cncjs_token(http, base, &target.login).await?),
         _ => None,
     };
     let mut io = Sio::connect(base, app == App::Cncjs, token.as_deref()).await?;
@@ -495,7 +510,13 @@ async fn watch_socket(app: App, http: &reqwest::Client, base: &reqwest::Url, log
     let (mut ping, mut relist) = (interval_at(Instant::now() + io.ping_every, io.ping_every), interval_at(Instant::now() + RELIST, RELIST));
     let (mut joining, mut ack_id, mut total) = (Joining::No, 0u64, 0.0);
     let (mut shown, v3) = (None, io.v3);
-    let no_machine = format!("{} is running but has no machine connected", app.label());
+    let no_machine = match (&target.machine, app) {
+        (Some(m), _) => format!("{} is running but has no machine connected at {m}", app.label()),
+        (None, App::Gsender) => "gSender is running but shows no machine connected. If it connects to the machine over \
+            Wi-Fi or Ethernet, edit this machine in MakerMon and enter the controller's IP as the machine"
+            .into(),
+        (None, _) => format!("{} is running but has no machine connected", app.label()),
+    };
     t.last.error = listener.then(|| no_machine.clone());
     if listener {
         io.emit("list", &[], None).await?;
@@ -537,7 +558,7 @@ async fn watch_socket(app: App, http: &reqwest::Client, base: &reqwest::Url, log
                     let a0 = args.first().cloned().unwrap_or(Value::Null);
                     match name.as_str() {
                         "serialport:list" if listener => {
-                            let found = port_in_use(&a0);
+                            let found = port_in_use(&args).or_else(|| if app == App::Gsender { target.machine.clone() } else { None });
                             let reopen = matches!(&joining, Joining::Ack { id: u64::MAX, fallback: true, .. });
                             match found {
                                 None => (snap.connected, t.last.error) = (false, Some(no_machine.clone())),
@@ -551,10 +572,9 @@ async fn watch_socket(app: App, http: &reqwest::Client, base: &reqwest::Url, log
                                     }
                                 }
                                 Some(port) if matches!(joining, Joining::No) && !snap.connected => match app {
-                                    App::Gsender => {
-                                        io.emit("addclient", &[json!(port)], None).await?;
-                                        (snap.connected, t.last.error) = (true, None); // gSender sends the state straight away
-                                    }
+                                    // Joined when the machine state comes back; until then this repeats every RELIST
+                                    // (gSender keeps one listener per socket, and ignores a port it doesn't have open).
+                                    App::Gsender => io.emit("addclient", &[json!(port)], None).await?,
                                     _ => {
                                         ack_id += 1;
                                         io.emit("attach", &[json!(port)], Some(ack_id)).await?;
@@ -564,12 +584,17 @@ async fn watch_socket(app: App, http: &reqwest::Client, base: &reqwest::Url, log
                                 Some(_) => {}
                             }
                         }
-                        "serialport:open" if listener && !snap.connected => io.emit("list", &[], None).await?,
+                        "serialport:open" | "serialport:change" if listener && !snap.connected => io.emit("list", &[], None).await?,
                         "serialport:close" if listener => {
                             (snap.connected, snap.job) = (false, None);
                             t.last.error = Some(no_machine.clone());
                         }
-                        "controller:state" => controller_state(&mut snap, args.get(1).unwrap_or(&Value::Null)),
+                        "controller:state" => {
+                            controller_state(&mut snap, args.get(1).unwrap_or(&Value::Null));
+                            if listener && !snap.connected && matches!(joining, Joining::No) {
+                                (snap.connected, t.last.error) = (true, None); // the sender sends it only to listeners
+                            }
+                        }
                         "sender:status" => sender_status(&mut snap, &a0),
                         "workflow:state" => workflow_state(&mut snap, a0.as_str().unwrap_or("")),
                         "status" if app == App::Openbuilds => snap = openbuilds(&a0, &mut total),
@@ -604,14 +629,15 @@ async fn watch_http(app: App, http: &reqwest::Client, base: &reqwest::Url, t: &m
 }
 
 /// Watch a machine through its sender until the task is aborted.
-pub async fn watch(id: String, name: String, app: App, url: String, login: Login, http: reqwest::Client, on: impl Fn(Status)) {
+pub async fn watch(id: String, name: String, target: Target, http: reqwest::Client, on: impl Fn(Status)) {
+    let (app, url) = (target.app, &target.url);
     let mut t = Tracker::new(id, name);
     loop {
-        let res = match reqwest::Url::parse(&url) {
+        let res = match reqwest::Url::parse(url) {
             Err(_) => Err("the address must be a full http:// URL".to_string()),
             Ok(base) => match app {
                 App::Ugs | App::Bcnc => watch_http(app, &http, &base, &mut t, &on).await,
-                _ => watch_socket(app, &http, &base, &login, &mut t, &on).await,
+                _ => watch_socket(&target, &http, &base, &mut t, &on).await,
             },
         };
         let Err(e) = res;
@@ -654,9 +680,11 @@ mod tests {
     #[test]
     fn picks_the_open_port() {
         let l = json!([{"port":"COM1","inuse":false},{"port":"COM4","inuse":true}]);
-        assert_eq!(port_in_use(&l).as_deref(), Some("COM4"));
-        assert_eq!(port_in_use(&json!([{"port":"10.1.0.217","inuse":{"type":"ethernet"}}])).as_deref(), Some("10.1.0.217"));
-        assert_eq!(port_in_use(&json!([{"port":"COM1","inuse":false}])), None);
+        assert_eq!(port_in_use(&[l]).as_deref(), Some("COM4"));
+        assert_eq!(port_in_use(&[json!([]), json!([]), json!([{"port":"10.1.0.217","inuse":{"type":"ethernet"}}])]).as_deref(), Some("10.1.0.217"));
+        // gSender's 2nd list: ports it doesn't recognize, such as a CH340 clone board
+        assert_eq!(port_in_use(&[json!([]), json!([{"port":"COM7","inuse":true}]), json!([])]).as_deref(), Some("COM7"));
+        assert_eq!(port_in_use(&[json!([{"port":"COM1","inuse":false}])]), None);
     }
 
     #[test]
@@ -737,9 +765,9 @@ mod tests {
         assert_eq!(t.apply(&s, Instant::now()), Change::None);
     }
 
-    /// A fake gSender in remote mode: MakerMon may only ask for the port list and to be added as a client.
-    #[tokio::test]
-    async fn gsender_listens_without_sending_commands() {
+    /// A fake gSender in remote mode with `open` connected: MakerMon may only ask for the port list and to be
+    /// added as a client. Like the real one, it answers `addclient` only for the port it has open.
+    async fn fake_gsender(list: &'static str, open: &'static str, machine: Option<&str>) -> (Vec<String>, Status) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -752,10 +780,8 @@ mod tests {
                 got.push(m.clone());
                 match parse(&m) {
                     Packet::Connect => ws.send(Message::text(r#"40{"sid":"x"}"#)).await.unwrap(),
-                    Packet::Event(n, _) if n == "list" => {
-                        ws.send(Message::text(r#"42["serialport:list",[{"port":"COM1","inuse":false},{"port":"COM4","inuse":true}]]"#)).await.unwrap();
-                    }
-                    Packet::Event(n, _) if n == "addclient" => {
+                    Packet::Event(n, _) if n == "list" => ws.send(Message::text(format!(r#"42["serialport:list",{list}]"#))).await.unwrap(),
+                    Packet::Event(n, a) if n == "addclient" && a[0] == open => {
                         for e in [
                             r#"42["controller:state","Grbl",{"status":{"activeState":"Run","wpos":{"x":"1","y":"2","z":"3"}}}]"#,
                             r#"42["sender:status",{"name":"part.nc","total":100,"received":40,"remainingTime":60000}]"#,
@@ -772,16 +798,36 @@ mod tests {
             panic!("client went away");
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(watch("g".into(), "3030".into(), App::Gsender, format!("http://127.0.0.1:{port}"), None, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let target = Target { app: App::Gsender, url: format!("http://127.0.0.1:{port}"), login: None, machine: machine.map(Into::into) };
+        let task = tokio::spawn(watch("g".into(), "3030".into(), target, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let (got, _ws) = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         let mut last = None;
         while let Ok(Some(s)) = timeout(Duration::from_millis(200), rx.recv()).await {
             last = Some(s);
         }
         task.abort();
+        (got, last.unwrap())
+    }
+
+    fn joined(s: &Status) {
+        assert_eq!((s.online, s.state.as_str(), s.file.as_deref(), s.progress, s.pos.as_deref(), s.error.as_deref()),
+            (true, "printing", Some("part.nc"), Some(40.0), Some("X1.000 Y2.000 Z3.000"), None));
+    }
+
+    #[tokio::test]
+    async fn gsender_listens_without_sending_commands() {
+        // USB machine: gSender's three lists (recognized, other, network ports)
+        let (got, s) = fake_gsender(r#"[{"port":"COM1","inuse":false},{"port":"COM4","inuse":true}],[],[]"#, "COM4", None).await;
         assert_eq!(got, ["40", r#"42["list"]"#, r#"42["addclient","COM4"]"#, "3"]);
-        let s = last.unwrap();
-        assert_eq!((s.online, s.state.as_str(), s.file.as_deref(), s.progress, s.pos.as_deref()), (true, "printing", Some("part.nc"), Some(40.0), Some("X1.000 Y2.000 Z3.000")));
+        joined(&s);
+    }
+
+    /// The reported bug: a Wi-Fi machine (Genmitsu) is in none of gSender's lists, so it read "no machine".
+    #[tokio::test]
+    async fn gsender_wifi_machine_joins_by_its_ip() {
+        let (got, s) = fake_gsender("[],[],[]", "10.1.0.217", Some("10.1.0.217")).await;
+        assert_eq!(got, ["40", r#"42["list"]"#, r#"42["addclient","10.1.0.217"]"#, "3"]);
+        joined(&s);
     }
 
     /// A fake CNCjs 1.14 (no `attach`): `open` goes out only for the port it reports open.
@@ -825,7 +871,7 @@ mod tests {
             panic!("client went away");
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(watch("c".into(), "cnc".into(), App::Cncjs, format!("http://127.0.0.1:{port}"), None, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let task = tokio::spawn(watch("c".into(), "cnc".into(), Target { app: App::Cncjs, url: format!("http://127.0.0.1:{port}"), login: None, machine: None }, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let (got, _ws) = timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
         let mut last = None;
         while let Ok(Some(s)) = timeout(Duration::from_millis(300), rx.recv()).await {
@@ -854,7 +900,7 @@ mod tests {
             }
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(watch("u".into(), "cnc".into(), App::Ugs, format!("http://127.0.0.1:{port}"), None, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let task = tokio::spawn(watch("u".into(), "cnc".into(), Target { app: App::Ugs, url: format!("http://127.0.0.1:{port}"), login: None, machine: None }, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let s = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
         task.abort();
         assert_eq!((s.online, s.state.as_str(), s.progress, s.file.as_deref()), (true, "paused", Some(50.0), Some("a.nc")));

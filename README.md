@@ -32,14 +32,14 @@ A GRBL controller takes one connection. Most ESP32 Wi-Fi controllers (Genmitsu, 
 
 | Sender | Remote access | Turn it on | MakerMon gets |
 |---|---|---|---|
-| [gSender](https://github.com/Sienci-Labs/gsender) | Remote Mode: phone and tablet UI, socket.io | Settings → Remote Mode on; use the address it shows (port 8000 by default) | state, file, progress, time left, position, feed, spindle |
+| [gSender](https://github.com/Sienci-Labs/gsender) | Remote Mode: phone and tablet UI, socket.io | Settings → Remote Mode on; use the address it shows (port 8000 by default). A machine gSender reaches over Wi-Fi or Ethernet also needs its IP in **machine**: gSender's port list doesn't show network machines | state, file, progress, time left, position, feed, spindle |
 | [CNCjs](https://github.com/cncjs/cncjs) | web UI, socket.io | start it with `--allow-remote-access` (or run MakerMon on the same PC, `127.0.0.1:8000`); give a user name and password if it has users | state, file, progress, time left, position, feed, spindle |
 | [Universal Gcode Sender](https://github.com/winder/Universal-G-Code-Sender) | web pendant, HTTP | start the web pendant (port 8080 by default) | state, file, progress, time left, position, feed, spindle |
 | [OpenBuilds CONTROL](https://github.com/OpenBuilds/OpenBuilds-CONTROL) | always on, port 3000, socket.io | allow port 3000 through the PC's firewall | state, progress (lines sent), position, feed, spindle |
 | [bCNC](https://github.com/vlachoudis/bCNC) | web pendant, HTTP | start the pendant and turn off local-only | state and position; no progress, so a run of ≥30 s that ends counts as finished |
 | Candle | none | can't be watched: use a direct connection | |
 
-How it listens: gSender gets `addclient` and CNCjs gets `attach` (in releases before `attach`, `open` on the port the sender already has open, which only adds a listener). Both add MakerMon as a listener on the port the sender already has open; MakerMon never opens a port itself. UGS and bCNC are read with HTTP status requests, once a second during a job and every 3 s at rest. OpenBuilds pushes its status to every client.
+How it listens: gSender gets `addclient` and CNCjs gets `attach` (in releases before `attach`, `open` on the port the sender already has open, which only adds a listener). Both add MakerMon as a listener on the port the sender already has open; MakerMon never opens a port itself. Until it has joined, MakerMon asks again every 2 s; gSender ignores `addclient` for a port it doesn't have open. UGS and bCNC are read with HTTP status requests, once a second during a job and every 3 s at rest. OpenBuilds pushes its status to every client.
 
 A direct connection to the controller is still there, for FluidNC jobs run from its SD card, or a machine you never run from a sender.
 
@@ -109,6 +109,7 @@ With the tray on, the window's close button only hides MakerMon, so it keeps wat
   - GRBL: feed/spindle overrides, soft reset.
 - **Console:** send one G-code line at a time.
 - A CNC watched through its sender has no controls here: run it from the sender.
+- A machine with a connection error has **[ retry ]** next to the message, to reconnect now instead of waiting.
 - **Camera:** the control page shows the full-frame-rate feed: the P1S's own stream, Fluidd's MJPEG `stream_url`, or a GRBL camera URL (MJPEG streams run at full rate; plain JPEG URLs are polled at up to 10 fps). A dropped feed retries after 2, 4, 8, 16 and 30 s, then stops and offers **retry camera** after a 15 s cooldown, so a busy camera isn't hammered. The P1S allows only one camera viewer at a time, so Bambu Studio or Handy watching it causes `Connection reset by peer`.
 
 - **Macros:** named buttons that send G-code one line at a time (park, probe Z, cooldown, or a Klipper macro name). Each line passes the same safety rule as the console and the run stops at the first refused line.

@@ -12,7 +12,7 @@
   type Device = {
     kind: Kind; id: string; name: string; host?: string; serial?: string; url?: string;
     port?: number; udp?: boolean; camera_url?: string | null; fluidnc?: boolean; cam?: Cam | null;
-    app?: App; user?: string | null;
+    app?: App; user?: string | null; machine?: string | null;
   };
   type Status = {
     id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
@@ -20,7 +20,7 @@
     pos?: string; feed?: number; spindle?: number;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
-  type Form = { kind: Kind | App | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; user: string; secret: string; port: number; udp: boolean; camera_url: string };
+  type Form = { kind: Kind | App | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; user: string; machine: string; secret: string; port: number; udp: boolean; camera_url: string };
 
   const THEMES = [
     ['vesper', 'Vesper'], ['matrix', 'Matrix'], ['amber', 'Amber CRT'], ['dracula', 'Dracula'], ['nord', 'Nord'],
@@ -495,7 +495,7 @@
 
   // No type preselected when adding by hand: a preset Bambu type had people adding a CNC asked for a LAN access code.
   function blankForm(f?: Found): Form {
-    return { kind: f?.kind ?? '', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', user: '', secret: '', port: 23, udp: false, camera_url: '' };
+    return { kind: f?.kind ?? '', name: f?.name ?? '', host: f?.host ?? '', serial: f?.serial ?? '', url: f?.url ?? '', user: '', machine: '', secret: '', port: 23, udp: false, camera_url: '' };
   }
 
   // Add-device popup: opened from discover (prefilled) or "add by hand". 'known' = already in the list.
@@ -509,7 +509,7 @@
   function openEdit(d: Device) {
     const kind: Form['kind'] = d.kind === 'sender' ? d.app ?? 'gsender'
       : d.kind !== 'grbl' ? d.kind : d.fluidnc ? 'fluidnc' : d.port === cncPort.genmitsu && !d.udp ? 'genmitsu' : 'grbl';
-    form = { kind, name: d.name, host: d.host ?? '', serial: d.serial ?? '', url: d.url ?? '', user: d.user ?? '', secret: '', port: d.port ?? 23, udp: !!d.udp, camera_url: d.camera_url ?? '' };
+    form = { kind, name: d.name, host: d.host ?? '', serial: d.serial ?? '', url: d.url ?? '', user: d.user ?? '', machine: d.machine ?? '', secret: '', port: d.port ?? 23, udp: !!d.udp, camera_url: d.camera_url ?? '' };
     editId = d.id;
     adding = 'edit';
   }
@@ -525,7 +525,8 @@
     const device =
       f.kind === 'bambu' ? { kind: 'bambu', id: '', name: f.name || 'P1S', host: f.host.trim(), serial: f.serial.trim() }
       : isSender(f.kind)
-        ? { kind: 'sender', id: '', name: f.name || 'CNC', app: f.kind, url: senderUrl(f.url, SENDERS[f.kind].port), user: f.kind === 'cncjs' ? f.user.trim() || null : null }
+        ? { kind: 'sender', id: '', name: f.name || 'CNC', app: f.kind, url: senderUrl(f.url, SENDERS[f.kind].port), user: f.kind === 'cncjs' ? f.user.trim() || null : null,
+            machine: f.kind === 'gsender' ? f.machine.trim() || null : null }
       : isCnc(f.kind)
         ? { kind: 'grbl', id: '', name: f.name || (f.kind === 'fluidnc' ? 'FluidNC' : f.kind === 'genmitsu' ? 'Genmitsu' : 'CNC'), host: f.host.trim(), port: Number(f.port),
             udp: f.kind === 'grbl' && f.udp, camera_url: f.camera_url.trim() || null, fluidnc: f.kind === 'fluidnc' }
@@ -542,6 +543,14 @@
       form = blankForm();
       adding = null;
     } catch (e) { fail(e); }
+  }
+
+  // Reconnect now instead of waiting for the next automatic retry.
+  let retrying = $state<Record<string, boolean>>({});
+  async function retry(d: Device) {
+    retrying[d.id] = true;
+    try { await invoke('retry_device', { id: d.id }); } catch (e) { fail(e); }
+    setTimeout(() => delete retrying[d.id], 3000); // long enough for a sender or printer to answer
   }
 
   async function remove(d: Device) {
@@ -727,7 +736,7 @@
       {/if}
       <dt>ADDR</dt><dd class="dim">{where(d)}</dd>
     </dl>
-    {#if s?.error}<div class="err">! {s.error}</div>{/if}
+    {#if s?.error}<div class="err">! {s.error} <button class="link" disabled={retrying[d.id]} onclick={(e) => { e.stopPropagation(); retry(d); }}>{retrying[d.id] ? '[ retrying… ]' : '[ retry ]'}</button></div>{/if}
     {#if dueTasks(d.id).length}<div class="warn">⚙ maintenance due: {dueTasks(d.id).map((t) => t.name).join(', ')}</div>{/if}
   {/snippet}
 
@@ -1266,6 +1275,12 @@
             <input bind:value={form.url} placeholder="192.168.1.20:{a.port}" required />
           </label>
           <p class="dim">{a.how}</p>
+          {#if form.kind === 'gsender'}
+            <label>machine <span class="dim">(Wi-Fi / Ethernet machines: the controller's IP, as gSender connects to it)</span>
+              <input bind:value={form.machine} placeholder="10.1.0.217" autocomplete="off" />
+            </label>
+            <p class="dim">gSender doesn't list a machine it reaches over the network, so MakerMon needs its IP to find it. USB machines are found on their own.</p>
+          {/if}
           {#if form.kind === 'cncjs'}
             <label>user <span class="dim">(only if CNCjs has users set up)</span> <input bind:value={form.user} autocomplete="off" /></label>
             <label>password <input type="password" bind:value={form.secret} placeholder={adding === 'edit' ? 'unchanged' : ''} autocomplete="off" /></label>

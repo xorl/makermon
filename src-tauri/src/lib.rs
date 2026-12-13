@@ -730,8 +730,26 @@ async fn sheet_loop(app: AppHandle) {
 }
 
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
+    if matches!(p.kind, shop::PlugKind::Kasa) {
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), kasa(p)).await;
+        return answer.unwrap_or_else(|_| Err("no answer within 5 s".into())).map_err(|e| format!("{}: {e}", p.host.trim()));
+    }
     let url = shop::url(p)?;
     http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
+}
+
+/// One Kasa request over TCP; the reply comes back framed the same way, with a 4-byte length first.
+async fn kasa(p: &shop::Plug) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(shop::kasa_addr(p)?).await.map_err(|e| e.to_string())?;
+    s.write_all(&shop::kasa_request(p.on)).await.map_err(|e| e.to_string())?;
+    let len = s.read_u32().await.map_err(|e| e.to_string())? as usize;
+    if len > 64 * 1024 {
+        return Err("not a Kasa plug (unexpected answer)".into());
+    }
+    let mut reply = vec![0; len];
+    s.read_exact(&mut reply).await.map_err(|e| e.to_string())?;
+    shop::kasa_reply(&reply)
 }
 
 fn notify(app: &AppHandle, ev: Ev, title: String, body: String) {

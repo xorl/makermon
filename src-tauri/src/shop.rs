@@ -62,6 +62,9 @@ pub enum PlugKind {
     /// Shelly Gen1
     Shelly1,
     Tasmota,
+    /// TP-Link Kasa plugs that switch without a login (HS103, HS105, EP10, KP115, KP125): local protocol on TCP
+    /// 9999. Tapo plugs and the Matter "M" models need the TP-Link account and are not supported.
+    Kasa,
     /// Any URL fetched with GET (e.g. a Home Assistant webhook with GET allowed)
     Url,
 }
@@ -96,21 +99,69 @@ pub fn still(event: Event, state: &str) -> bool {
     }
 }
 
+/// The plug's address as typed: just an IP or hostname, no scheme or path.
+pub fn host(p: &Plug) -> Result<&str, String> {
+    let h = p.host.trim();
+    if h.is_empty() || h.contains(['/', '?', '#', ' ', '@']) {
+        return Err("plug host: just the IP or hostname, e.g. 192.168.1.40".into());
+    }
+    Ok(h)
+}
+
 // ponytail: relay/switch 0 only; other channels or brands go through the Url kind.
 pub fn url(p: &Plug) -> Result<String, String> {
     let h = p.host.trim();
     if matches!(p.kind, PlugKind::Url) {
         return if h.starts_with("http://") || h.starts_with("https://") { Ok(h.into()) } else { Err("plug URL must start with http://".into()) };
     }
-    if h.is_empty() || h.contains(['/', '?', '#', ' ', '@']) {
-        return Err("plug host: just the IP or hostname, e.g. 192.168.1.40".into());
-    }
+    let h = host(p)?;
     Ok(match p.kind {
         PlugKind::Shelly => format!("http://{h}/rpc/Switch.Set?id=0&on={}", p.on),
         PlugKind::Shelly1 => format!("http://{h}/relay/0?turn={}", if p.on { "on" } else { "off" }),
         PlugKind::Tasmota => format!("http://{h}/cm?cmnd=Power%20{}", if p.on { "On" } else { "Off" }),
+        PlugKind::Kasa => return Err("Kasa plugs don't use a URL".into()),
         PlugKind::Url => unreachable!(),
     })
+}
+
+/// Where to connect: Kasa always listens on 9999, so a port in the address is a mistake.
+pub fn kasa_addr(p: &Plug) -> Result<String, String> {
+    let h = host(p)?;
+    if h.contains(':') {
+        return Err("Kasa plug: just the IP, without a port, e.g. 192.168.1.40".into());
+    }
+    Ok(format!("{h}:9999"))
+}
+
+/// Kasa's local protocol scrambles each byte with the previous scrambled byte, starting from 171. It hides
+/// nothing; it's simply the format the plug expects.
+fn kasa_xor(data: &[u8], scrambling: bool) -> Vec<u8> {
+    let mut key = 171u8;
+    data.iter()
+        .map(|&b| {
+            let out = key ^ b;
+            key = if scrambling { out } else { b };
+            out
+        })
+        .collect()
+}
+
+/// One request as sent over TCP: 4-byte big-endian length, then the scrambled JSON.
+pub fn kasa_request(on: bool) -> Vec<u8> {
+    let body = format!(r#"{{"system":{{"set_relay_state":{{"state":{}}}}}}}"#, u8::from(on));
+    let mut out = (body.len() as u32).to_be_bytes().to_vec();
+    out.extend(kasa_xor(body.as_bytes(), true));
+    out
+}
+
+/// Checks the plug's reply (scrambled JSON, length prefix already removed): `err_code` 0 means it switched.
+pub fn kasa_reply(data: &[u8]) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_slice(&kasa_xor(data, false)).map_err(|_| "Kasa plug sent an answer it couldn't read".to_string())?;
+    match v.pointer("/system/set_relay_state/err_code").and_then(serde_json::Value::as_i64) {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!("Kasa plug refused (error {code})")),
+        None => Err("Kasa plug didn't confirm the switch".into()),
+    }
 }
 
 /// Add run time; returns the tasks that just became due.
@@ -333,6 +384,24 @@ mod tests {
         assert_eq!(url(&p(PlugKind::Tasmota, "plug.local")).unwrap(), "http://plug.local/cm?cmnd=Power%20On");
         assert!(url(&p(PlugKind::Shelly1, "10.0.0.5/x")).is_err());
         assert!(url(&p(PlugKind::Url, "10.0.0.5")).is_err());
+        assert!(url(&p(PlugKind::Kasa, "10.0.0.5")).is_err());
+        assert!(kasa_addr(&p(PlugKind::Kasa, "10.0.0.5:9999")).is_err());
+        assert_eq!(kasa_addr(&p(PlugKind::Kasa, " 10.0.0.5 ")).unwrap(), "10.0.0.5:9999");
+        assert_eq!(url(&p(PlugKind::Tasmota, "10.0.0.5:8080")).unwrap(), "http://10.0.0.5:8080/cm?cmnd=Power%20On"); // ports still fine there
+
+        // Kasa: 4-byte length, then each byte XORed with the previous scrambled byte, starting from 171.
+        let on = kasa_request(true);
+        let body = br#"{"system":{"set_relay_state":{"state":1}}}"#;
+        assert_eq!(on[..4], (body.len() as u32).to_be_bytes());
+        assert_eq!(on[4], 171 ^ b'{');
+        assert_eq!(on[5], on[4] ^ b'"');
+        assert_eq!(kasa_xor(&on[4..], false), body);
+        assert!(kasa_xor(&kasa_request(false)[4..], false).ends_with(br#""state":0}}}"#));
+        let reply = |json: &str| kasa_xor(json.as_bytes(), true);
+        assert!(kasa_reply(&reply(r#"{"system":{"set_relay_state":{"err_code":0}}}"#)).is_ok());
+        assert!(kasa_reply(&reply(r#"{"system":{"set_relay_state":{"err_code":-1}}}"#)).is_err());
+        assert!(kasa_reply(&reply(r#"{"system":{}}"#)).is_err());
+        assert!(kasa_reply(b"not json").is_err());
 
         let mut s = Shop { tasks: vec![Task { name: "lube".into(), every: 10.0, last: 0.0 }], ..Default::default() };
         assert!(tick(&mut s, 9.9).is_empty());

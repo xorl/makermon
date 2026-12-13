@@ -175,12 +175,16 @@ struct Settings {
     bed_cool: u8,
     /// Alert when a running job shows no progress for this many minutes. 0 = off.
     stall_min: u16,
+    /// Alert when a job watched through gSender or CNCjs shows running but its sent/received line counts stand
+    /// still this many seconds (the controller stopped answering). 0 = off. Owned by the backend: set_settings
+    /// keeps it, so only settings.json changes it.
+    sender_stall_s: u16,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, notifiers: vec![], discord: None, discord_events: None, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
+        Self { notify: true, notifiers: vec![], discord: None, discord_events: None, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, sender_stall_s: 60, milestones: vec![100] }
     }
 }
 
@@ -446,7 +450,8 @@ fn start(app: &AppHandle, d: Device) {
         }
         Device::Sender { id, name, app: kind, url, user, machine, .. } => {
             let login = user.map(|u| (u, get_secret(&device_key(&id)).unwrap_or_default()));
-            let target = senders::Target { app: kind, url, login, machine };
+            let stall = std::time::Duration::from_secs(app.state::<Mon>().settings.lock().unwrap().sender_stall_s.into());
+            let target = senders::Target { app: kind, url, login, machine, stall };
             spawn(senders::watch(id, name, target, app.state::<Mon>().http.clone(), on))
         }
     };
@@ -470,11 +475,17 @@ fn on_status(app: &AppHandle, new: Status) {
     }
     match walk {
         Some(shop::Alert::BedCool(t)) => notify(app, Ev::BedCool, format!("{}: bed cooled to {t:.0}°", new.name), "Ready to remove the part".into()),
-        Some(shop::Alert::Stalled(m)) => {
+        // Already alerted below, and sooner, for a sender whose line counts stopped.
+        Some(shop::Alert::Stalled(m)) if !new.stalled => {
             let what = new.file.clone().unwrap_or_default();
             alert(app, Ev::Stuck, format!("{} may be stuck", new.name), format!("No progress for {m} min · {what}"), Some(new.id.clone()));
         }
-        None => {}
+        _ => {}
+    }
+    if new.stalled && !prev.stalled {
+        let what = new.file.clone().map(|f| format!(" · {f}")).unwrap_or_default();
+        let body = format!("Shown as running, but no G-code lines have gone out or come back. Check the controller's connection.{what}");
+        alert(app, Ev::Stuck, format!("{} may be stuck", new.name), body, Some(new.id.clone()));
     }
     if let Some(m) = printers::milestone(&prev, &new, &marks) {
         let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
@@ -1312,7 +1323,7 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     {
         let mon = app.state::<Mon>();
         let cur = mon.settings.lock().unwrap();
-        settings.notified_release = cur.notified_release.clone(); // backend-owned
+        (settings.notified_release, settings.sender_stall_s) = (cur.notified_release.clone(), cur.sender_stall_s); // backend-owned
         settings.notifiers = cur.notifiers.clone(); // changed through save_notifier / remove_notifier
     }
     write_settings(&app, &settings)?;

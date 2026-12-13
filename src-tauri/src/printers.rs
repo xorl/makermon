@@ -41,6 +41,9 @@ pub struct Status {
     pub pos: Option<String>,
     pub feed: Option<f64>,
     pub spindle: Option<f64>,
+    /// Watched through a sender: it shows the job running, but no lines have gone out or come back for the
+    /// `sender_stall_s` setting.
+    pub stalled: bool,
 }
 
 /// Which state changes are worth a notification.

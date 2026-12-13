@@ -17,7 +17,7 @@
   type Status = {
     id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
     remaining_min?: number; layer?: string; nozzle?: number; bed?: number; error?: string;
-    pos?: string; feed?: number; spindle?: number;
+    pos?: string; feed?: number; spindle?: number; stalled?: boolean;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
   type Form = { kind: Kind | App | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; user: string; machine: string; secret: string; port: number; udp: boolean; camera_url: string };
@@ -61,8 +61,8 @@
   let nAdd = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
   type Events = { finished: boolean; progress: boolean; failed: boolean; cancelled: boolean; paused: boolean; alarm: boolean; stuck: boolean; bed_cool: boolean; maintenance: boolean; plug: boolean };
-  type Settings = { notify: boolean; notifiers: Notifier[]; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, notifiers: [], tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
+  type Settings = { notify: boolean; notifiers: Notifier[]; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; sender_stall_s: number; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, notifiers: [], tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, sender_stall_s: 60, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -627,7 +627,7 @@
     ['cancelled', 'job cancelled', true, null],
     ['paused', 'job paused', true, null],
     ['alarm', 'CNC alarm', true, null],
-    ['stuck', 'job stuck', true, cfg.stall_min ? null : 'off in walk-away alerts'],
+    ['stuck', 'job stuck', true, cfg.stall_min || cfg.sender_stall_s ? null : 'off in walk-away alerts'],
     ['bed_cool', 'bed cooled', false, cfg.bed_cool ? null : 'off in walk-away alerts'],
     ['maintenance', 'maintenance due', false, null],
     ['plug', 'smart plug failed', false, null],
@@ -737,6 +737,7 @@
       <dt>ADDR</dt><dd class="dim">{where(d)}</dd>
     </dl>
     {#if s?.error}<div class="err">! {s.error} <button class="link" disabled={retrying[d.id]} onclick={(e) => { e.stopPropagation(); retry(d); }}>{retrying[d.id] ? '[ retrying… ]' : '[ retry ]'}</button></div>{/if}
+    {#if s?.stalled}<div class="warn">⚠ shown as running, but no G-code lines have moved for {cfg.sender_stall_s} s: check the controller's connection</div>{/if}
     {#if dueTasks(d.id).length}<div class="warn">⚙ maintenance due: {dueTasks(d.id).map((t) => t.name).join(', ')}</div>{/if}
   {/snippet}
 

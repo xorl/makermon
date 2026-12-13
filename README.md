@@ -59,6 +59,8 @@ Desktop alerts use the OS notification centre: Notification Center on macOS, toa
 - **Bed cooled:** after a job, "bed cooled to 34°, ready to remove the part" once the bed drops below 35 °C. Only jobs that heated the bed past that (+5 °C) count, so cold-plate prints and CNC jobs never alert.
 - **Stuck job:** a running job that shows no progress for 30 min. Progress %, layer and (GRBL) position all count as movement, so a long Bambu print with slow whole-% steps doesn't false-alarm while layers advance.
 
+**Stalled sender** (gSender, CNCjs): a job the sender shows as running, but whose sent and received G-code line counts haven't moved for 60 s. This happens when a controller's Wi-Fi module stops answering: the sender keeps saying "running" and shows no error. The machine's panel shows a warning, and an alert goes out through each service's **stuck** switch. Both clear once lines move again or the job ends. A paused job, or one with every line acknowledged (the controller is finishing its last moves), never counts. A single very slow, long move can hold the counts still too; if that false-alarms, raise the time. To change it, or turn it off with 0, set `sender_stall_s` in `settings.json` while MakerMon is closed.
+
 **Notification services** send the same alerts to your phone or chat. Under Config → **add notification service**, pick one and fill in the form. You can add as many as you like, including several of one kind (two Discord channels, say), and each gets its own box with:
 - **send alerts here**, to pause a service without deleting it
 - which alerts it gets (job finished, progress marks, failed, cancelled, paused, CNC alarm, stuck, bed cooled, maintenance due, smart plug failed), all on for a new service; desktop alerts aren't affected

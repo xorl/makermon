@@ -178,7 +178,15 @@ pub fn validate(s: &Shop) -> Result<(), String> {
     if s.macros.iter().any(|m| m.name.trim().is_empty() || m.gcode.trim().is_empty()) {
         return Err("macros need a name and G-code".into());
     }
-    s.plugs.iter().try_for_each(|p| url(p).map(drop))
+    s.plugs.iter().try_for_each(check)
+}
+
+/// Is the plug's address usable for its kind?
+pub fn check(p: &Plug) -> Result<(), String> {
+    match p.kind {
+        PlugKind::Kasa => kasa_addr(p).map(drop),
+        _ => url(p).map(drop),
+    }
 }
 
 // ---------- job history (history.jsonl, one finished job per line) ----------
@@ -402,6 +410,9 @@ mod tests {
         assert!(kasa_reply(&reply(r#"{"system":{"set_relay_state":{"err_code":-1}}}"#)).is_err());
         assert!(kasa_reply(&reply(r#"{"system":{}}"#)).is_err());
         assert!(kasa_reply(b"not json").is_err());
+        let shop = |pl: Plug| Shop { plugs: vec![pl], ..Default::default() };
+        assert!(validate(&shop(p(PlugKind::Kasa, "10.0.0.5"))).is_ok()); // saved without a URL
+        assert!(validate(&shop(p(PlugKind::Kasa, "10.0.0.5:9999"))).is_err());
 
         let mut s = Shop { tasks: vec![Task { name: "lube".into(), every: 10.0, last: 0.0 }], ..Default::default() };
         assert!(tick(&mut s, 9.9).is_empty());

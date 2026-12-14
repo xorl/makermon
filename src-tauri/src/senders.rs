@@ -18,7 +18,7 @@
 //! - OpenBuilds CONTROL (socket.io 4, port 3000): broadcasts `status` to every client. MakerMon sends nothing.
 //! - UGS web pendant: `GET /api/v1/status/getStatus`. bCNC pendant: `GET /state`.
 
-use std::{convert::Infallible, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -507,8 +507,9 @@ pub struct Target {
     /// The machine's port as the sender names it (gSender: the controller's IP for Wi-Fi / Ethernet, or COM3),
     /// for when the sender's port list doesn't show it.
     pub machine: Option<String>,
-    /// Flag a running job whose line counts stand still this long (`Status::stalled`). Zero: off.
-    pub stall: Duration,
+    /// Flag a running job whose line counts stand still this long (`Status::stalled`). Zero: off. Asked each
+    /// time, so a changed setting applies without rejoining the sender mid-job.
+    pub stall: Arc<dyn Fn() -> Duration + Send + Sync>,
 }
 
 async fn cncjs_token(http: &reqwest::Client, base: &reqwest::Url, login: &Login) -> Result<String, String> {
@@ -559,7 +560,10 @@ async fn watch_socket(target: &Target, http: &reqwest::Client, base: &reqwest::U
     let (mut joining, mut ack_id, mut total) = (Joining::No, 0u64, 0.0);
     let (mut shown, v3) = (None, io.v3);
     // Only a clock: it reads no socket and sends nothing, so a silent sender still gets its job looked at.
-    let stall_every = if target.stall.is_zero() { STALL_CHECK } else { target.stall.min(STALL_CHECK) };
+    let stall_every = match (target.stall)() {
+        d if d.is_zero() => STALL_CHECK,
+        d => d.min(STALL_CHECK),
+    };
     let mut stall_check = interval_at(Instant::now() + stall_every, stall_every);
     stall_check.set_missed_tick_behavior(MissedTickBehavior::Delay); // idle between jobs: no burst of old ticks after
     let no_machine = match (&target.machine, app) {
@@ -657,6 +661,7 @@ async fn watch_socket(target: &Target, http: &reqwest::Client, base: &reqwest::U
                 _ => continue,
             }
         }
+        t.stall.after = (target.stall)();
         t.fold(&snap, Instant::now());
         if due(classify(&before, &t.last), &mut shown) {
             on(t.last.clone());
@@ -685,7 +690,6 @@ async fn watch_http(app: App, http: &reqwest::Client, base: &reqwest::Url, t: &m
 pub async fn watch(id: String, name: String, target: Target, http: reqwest::Client, on: impl Fn(Status)) {
     let (app, url) = (target.app, &target.url);
     let mut t = Tracker::new(id, name);
-    t.stall.after = target.stall;
     loop {
         let res = match reqwest::Url::parse(url) {
             Err(_) => Err("the address must be a full http:// URL".to_string()),
@@ -899,7 +903,7 @@ mod tests {
             panic!("client went away");
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let target = Target { app: App::Gsender, url: format!("http://127.0.0.1:{port}"), login: None, machine: machine.map(Into::into), stall: Duration::ZERO };
+        let target = Target { app: App::Gsender, url: format!("http://127.0.0.1:{port}"), login: None, machine: machine.map(Into::into), stall: Arc::new(|| Duration::ZERO) };
         let task = tokio::spawn(watch("g".into(), "3030".into(), target, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let (got, _ws) = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         let mut last = None;
@@ -968,7 +972,7 @@ mod tests {
             panic!("client went away");
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let target = Target { app: App::Gsender, url: format!("http://127.0.0.1:{port}"), login: None, machine: Some("10.1.0.217".into()), stall: Duration::from_millis(200) };
+        let target = Target { app: App::Gsender, url: format!("http://127.0.0.1:{port}"), login: None, machine: Some("10.1.0.217".into()), stall: Arc::new(|| Duration::from_millis(200)) };
         let task = tokio::spawn(watch("g".into(), "3030".into(), target, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let (got, _ws) = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         let mut seen = vec![];
@@ -1029,7 +1033,7 @@ mod tests {
             panic!("client went away");
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(watch("c".into(), "cnc".into(), Target { app: App::Cncjs, url: format!("http://127.0.0.1:{port}"), login: None, machine: None, stall: Duration::ZERO }, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let task = tokio::spawn(watch("c".into(), "cnc".into(), Target { app: App::Cncjs, url: format!("http://127.0.0.1:{port}"), login: None, machine: None, stall: Arc::new(|| Duration::ZERO) }, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let (got, _ws) = timeout(Duration::from_secs(10), server).await.unwrap().unwrap();
         let mut last = None;
         while let Ok(Some(s)) = timeout(Duration::from_millis(300), rx.recv()).await {
@@ -1058,7 +1062,7 @@ mod tests {
             }
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(watch("u".into(), "cnc".into(), Target { app: App::Ugs, url: format!("http://127.0.0.1:{port}"), login: None, machine: None, stall: Duration::ZERO }, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let task = tokio::spawn(watch("u".into(), "cnc".into(), Target { app: App::Ugs, url: format!("http://127.0.0.1:{port}"), login: None, machine: None, stall: Arc::new(|| Duration::ZERO) }, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
         let s = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
         task.abort();
         assert_eq!((s.online, s.state.as_str(), s.progress, s.file.as_deref()), (true, "paused", Some(50.0), Some("a.nc")));

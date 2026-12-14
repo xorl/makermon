@@ -176,8 +176,7 @@ struct Settings {
     /// Alert when a running job shows no progress for this many minutes. 0 = off.
     stall_min: u16,
     /// Alert when a job watched through gSender or CNCjs shows running but its sent/received line counts stand
-    /// still this many seconds (the controller stopped answering). 0 = off. Owned by the backend: set_settings
-    /// keeps it, so only settings.json changes it.
+    /// still this many seconds (the controller stopped answering). 0 = off, else 10-3600.
     sender_stall_s: u16,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
@@ -450,7 +449,8 @@ fn start(app: &AppHandle, d: Device) {
         }
         Device::Sender { id, name, app: kind, url, user, machine, .. } => {
             let login = user.map(|u| (u, get_secret(&device_key(&id)).unwrap_or_default()));
-            let stall = std::time::Duration::from_secs(app.state::<Mon>().settings.lock().unwrap().sender_stall_s.into());
+            let a = app.clone();
+            let stall = std::sync::Arc::new(move || std::time::Duration::from_secs(a.state::<Mon>().settings.lock().unwrap().sender_stall_s.into()));
             let target = senders::Target { app: kind, url, login, machine, stall };
             spawn(senders::watch(id, name, target, app.state::<Mon>().http.clone(), on))
         }
@@ -1305,14 +1305,22 @@ fn get_settings(app: AppHandle, mon: State<Mon>) -> Settings {
     s
 }
 
-#[tauri::command]
-fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
-    if settings.milestones.iter().any(|&m| m == 0 || m > 100) {
+fn check_settings(s: &Settings) -> Result<(), String> {
+    if s.milestones.iter().any(|&m| m == 0 || m > 100) {
         return Err("milestones must be between 1 and 100".into());
     }
-    if settings.bed_cool > 60 || settings.stall_min > 1440 {
+    if s.bed_cool > 60 || s.stall_min > 1440 {
         return Err("bed cool-down is 0-60 °C, stall time 0-1440 min".into());
     }
+    if matches!(s.sender_stall_s, 1..10 | 3601..) {
+        return Err("sender stall time is 10-3600 s (0 turns it off)".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
+    check_settings(&settings)?;
     settings.milestones.sort_unstable();
     settings.milestones.dedup();
     let al = app.autolaunch();
@@ -1323,7 +1331,7 @@ fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     {
         let mon = app.state::<Mon>();
         let cur = mon.settings.lock().unwrap();
-        (settings.notified_release, settings.sender_stall_s) = (cur.notified_release.clone(), cur.sender_stall_s); // backend-owned
+        settings.notified_release = cur.notified_release.clone(); // backend-owned
         settings.notifiers = cur.notifiers.clone(); // changed through save_notifier / remove_notifier
     }
     write_settings(&app, &settings)?;
@@ -1672,6 +1680,14 @@ mod tests {
         assert_eq!(old.discord, Some(false));
         assert!(!old.discord_events.as_ref().unwrap().stuck);
         assert!(!serde_json::to_string(&old).unwrap().contains("discord")); // and never written back
+    }
+
+    #[test]
+    fn settings_ranges() {
+        let with = |sender_stall_s| super::check_settings(&super::Settings { sender_stall_s, ..Default::default() });
+        assert!(with(0).is_ok() && with(10).is_ok() && with(3600).is_ok()); // 0 = off
+        assert!(with(5).is_err() && with(3601).is_err());
+        assert!(super::check_settings(&super::Settings { milestones: vec![0], ..Default::default() }).is_err());
     }
 
     #[test]

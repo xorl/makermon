@@ -1352,6 +1352,12 @@
             <input type="number" min="1" max="1440" value={cfg.stall_min || 30} disabled={!cfg.notify || !cfg.stall_min} aria-label="Stall minutes" onchange={(e) => saveSettings({ stall_min: Number(e.currentTarget.value) })} />
             min <span class="dim">(clog, frozen host; progress, layer and CNC position all count as movement)</span>
           </label>
+          <label class="btns">
+            <input type="checkbox" checked={cfg.sender_stall_s > 0} disabled={!cfg.notify} onchange={() => saveSettings({ sender_stall_s: cfg.sender_stall_s ? 0 : 60 })} />
+            gSender / CNCjs job sends no G-code lines for
+            <input type="number" min="10" max="3600" value={cfg.sender_stall_s || 60} disabled={!cfg.notify || !cfg.sender_stall_s} aria-label="Sender stall seconds" onchange={(e) => saveSettings({ sender_stall_s: Number(e.currentTarget.value) })} />
+            s <span class="dim">(controller stopped answering; raise it if very slow, long moves false-alarm)</span>
+          </label>
         </div>
         <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button> <span class="dim">(desktop, and every service that's on)</span></div>
       </section>

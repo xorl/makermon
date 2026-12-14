@@ -490,7 +490,11 @@ fn on_status(app: &AppHandle, new: Status) {
         notify(app, Ev::Progress, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
     } else if let Some(verb) = printers::transition(&prev.state, &new.state) {
         if let Some(ev) = Ev::from_verb(verb).filter(|&e| e != Ev::Finished || marks.contains(&100)) {
-            alert(app, ev, format!("{} {verb}", new.name), new.file.unwrap_or_default(), Some(new.id.clone())); // with a camera photo on Discord
+            let body = match (&new.paused, ev) {
+                (Some(p), Ev::Paused) => pause_text(p, new.file.as_deref()),
+                _ => new.file.unwrap_or_default(),
+            };
+            alert(app, ev, format!("{} {verb}", new.name), body, Some(new.id.clone())); // with a camera photo on Discord
         }
     }
 }
@@ -743,14 +747,26 @@ async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
     http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
 }
 
+/// "line X of Y", plus lines that went out without an answer: where to restart a sender's job from.
+fn line_text(at: &printers::LineAt) -> String {
+    match at.sent.saturating_sub(at.line) {
+        0 => format!("line {} of {}", at.line, at.total),
+        n => format!("line {} of {} ({n} more sent, never acknowledged)", at.line, at.total),
+    }
+}
+
 /// The stall alert's text: where the job stopped, so it can be restarted from that line.
-fn stall_text(at: &printers::StalledAt, file: Option<&str>) -> String {
-    let unanswered = match at.sent.saturating_sub(at.line) {
-        0 => String::new(),
-        n => format!(" ({n} more sent, never acknowledged)"),
-    };
+fn stall_text(at: &printers::LineAt, file: Option<&str>) -> String {
     let file = file.map(|f| format!(" · {f}")).unwrap_or_default();
-    format!("Stopped at line {} of {}{unanswered}, though still shown as running. Check the controller's connection.{file}", at.line, at.total)
+    format!("Stopped at {}, though still shown as running. Check the controller's connection.{file}", line_text(at))
+}
+
+/// A sender's pause: where, and why it says it paused ("error:2 (Bad number format)", "M6 tool change").
+fn pause_text(p: &printers::Pause, file: Option<&str>) -> String {
+    let at = p.at.as_ref().map(|a| format!("Paused at {}", line_text(a))).unwrap_or_else(|| "Paused".into());
+    let why = p.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+    let file = file.map(|f| format!(" · {f}")).unwrap_or_default();
+    format!("{at}{why}{file}")
 }
 
 fn notify(app: &AppHandle, ev: Ev, title: String, body: String) {
@@ -1692,10 +1708,14 @@ mod tests {
 
     #[test]
     fn stall_alert_names_the_line() {
-        let at = |line, sent| super::printers::StalledAt { line, sent, total: 144814 };
+        let at = |line, sent| super::printers::LineAt { line, sent, total: 144814 };
         assert_eq!(super::stall_text(&at(76590, 76590), Some("brake.nc")),
             "Stopped at line 76590 of 144814, though still shown as running. Check the controller's connection. · brake.nc");
         assert!(super::stall_text(&at(76590, 76594), None).contains("line 76590 of 144814 (4 more sent, never acknowledged)"));
+        let pause = |at, reason: Option<&str>| super::printers::Pause { at, reason: reason.map(Into::into) };
+        assert_eq!(super::pause_text(&pause(Some(at(76580, 76580)), Some("error:2 (Bad number format)")), Some("brake.nc")),
+            "Paused at line 76580 of 144814: error:2 (Bad number format) · brake.nc");
+        assert_eq!(super::pause_text(&pause(None, Some("M6 tool change")), None), "Paused: M6 tool change");
     }
 
     #[test]

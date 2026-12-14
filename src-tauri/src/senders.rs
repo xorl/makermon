@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
-use crate::printers::{StalledAt, Status, MIN_JOB};
+use crate::printers::{LineAt, Pause, Status, MIN_JOB};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -70,6 +70,9 @@ const RELIST: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(5);
 /// While a job runs, look at its line counts this often (at most): a stalled sender may push nothing at all.
 const STALL_CHECK: Duration = Duration::from_secs(5);
+/// A sender says "paused" before it says why (the reason comes with its next `sender:status`): wait this long
+/// for the reason, so the pause alert can carry it.
+const HOLD_WAIT: Duration = Duration::from_millis(1500);
 
 // ---------- what a sender reports, made uniform ----------
 
@@ -96,6 +99,8 @@ pub struct Snap {
     pub spindle: Option<f64>,
     /// CNCjs / gSender: lines of the file sent to the controller and acknowledged by it.
     pub lines: Option<Lines>,
+    /// CNCjs / gSender: why the sender is holding the job, e.g. "error:2 (Bad number format)" or "M6 tool change".
+    pub hold: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +123,7 @@ struct Stall {
 impl Stall {
     /// Where a running job stopped, once its sent and received counts have stood still for `after`. A paused
     /// job is meant to stand still, and one with every line acknowledged is only finishing its last moves.
-    fn check(&mut self, running: bool, lines: Option<Lines>, now: Instant) -> Option<StalledAt> {
+    fn check(&mut self, running: bool, lines: Option<Lines>, now: Instant) -> Option<LineAt> {
         let Some(l) = lines.filter(|l| running && !self.after.is_zero() && l.received < l.total) else {
             (self.lines, self.since) = (None, None);
             return None;
@@ -127,7 +132,14 @@ impl Stall {
         if self.lines != counts {
             (self.lines, self.since) = (counts, Some(now));
         }
-        self.since.filter(|&t| now - t >= self.after).map(|_| StalledAt { line: l.received, sent: l.sent, total: l.total })
+        self.since.filter(|&t| now - t >= self.after).map(|_| l.at())
+    }
+}
+
+impl Lines {
+    /// Where the job is: the last line the controller acknowledged.
+    fn at(self) -> LineAt {
+        LineAt { line: self.received, sent: self.sent, total: self.total }
     }
 }
 
@@ -217,6 +229,8 @@ impl Tracker {
         }
         (self.last.feed, self.last.spindle) = (s.feed.or(self.last.feed), s.spindle.or(self.last.spindle));
         self.last.stalled = self.stall.check(state == "printing" && s.connected, s.lines, now);
+        self.last.paused = (state == "paused" && (s.lines.is_some() || s.hold.is_some()))
+            .then(|| Pause { at: s.lines.map(Lines::at), reason: s.hold.clone() });
         self.last.state = state;
         self.last.online = s.connected;
     }
@@ -229,6 +243,7 @@ pub fn classify(old: &Status, new: &Status) -> Change {
         || old.file != new.file
         || old.error != new.error
         || old.stalled != new.stalled
+        || old.paused != new.paused
         || old.progress.map(f64::floor) != new.progress.map(f64::floor);
     if major {
         Change::Major
@@ -285,6 +300,17 @@ pub fn sender_status(s: &mut Snap, v: &Value) {
         (Some(sent), Some(received), Some(total)) => Some(Lines { sent, received, total }),
         _ => None,
     };
+    // `holdReason`: `{ err: "error:2 (Bad number format)" }` for a controller error, `{ data: "M6" }` for a program pause.
+    let r = &v["holdReason"];
+    s.hold = (v["hold"] == true).then(|| r["err"].as_str().or(r["data"].as_str()).or(r.as_str())).flatten().map(|h| {
+        match h.trim() {
+            "M0" | "M00" => "M0 program pause",
+            "M1" | "M01" => "M1 optional stop",
+            "M6" | "M06" => "M6 tool change",
+            h => h,
+        }
+        .to_string()
+    });
 }
 
 /// CNCjs / gSender `workflow:state`: idle | running | paused.
@@ -318,6 +344,7 @@ pub fn ugs(v: &Value) -> Snap {
         feed: num(&v["feedSpeed"]),
         spindle: num(&v["spindleSpeed"]),
         lines: None,
+        hold: None,
     }
 }
 
@@ -559,6 +586,8 @@ async fn watch_socket(target: &Target, http: &reqwest::Client, base: &reqwest::U
     let (mut ping, mut relist) = (interval_at(Instant::now() + io.ping_every, io.ping_every), interval_at(Instant::now() + RELIST, RELIST));
     let (mut joining, mut ack_id, mut total) = (Joining::No, 0u64, 0.0);
     let (mut shown, v3) = (None, io.v3);
+    // Waiting for a pause's reason (HOLD_WAIT), and owing the UI that pause once it's known or the wait is over.
+    let (mut settle, mut owed, mut shown_paused): (Option<Instant>, bool, bool) = (None, false, false);
     // Only a clock: it reads no socket and sends nothing, so a silent sender still gets its job looked at.
     let stall_every = match (target.stall)() {
         d if d.is_zero() => STALL_CHECK,
@@ -587,6 +616,7 @@ async fn watch_socket(target: &Target, http: &reqwest::Client, base: &reqwest::U
         tokio::select! {
             _ = ping.tick(), if v3 => io.send("2").await?,
             _ = stall_check.tick(), if snap.lines.is_some() && snap.job == Some(Job::Running) => {}
+            _ = tokio::time::sleep_until(settle.unwrap_or_else(Instant::now)), if settle.is_some() => {}
             _ = relist.tick(), if listener && !snap.connected && matches!(joining, Joining::No) => io.emit("list", &[], None).await?,
             _ = tokio::time::sleep_until(deadline), if matches!(joining, Joining::Ack { .. }) => {
                 let Joining::Ack { port, fallback, .. } = std::mem::replace(&mut joining, Joining::No) else { unreachable!() };
@@ -662,8 +692,20 @@ async fn watch_socket(target: &Target, http: &reqwest::Client, base: &reqwest::U
             }
         }
         t.stall.after = (target.stall)();
-        t.fold(&snap, Instant::now());
-        if due(classify(&before, &t.last), &mut shown) {
+        let now = Instant::now();
+        t.fold(&snap, now);
+        let unexplained = t.last.paused.as_ref().is_some_and(|p| p.reason.is_none());
+        match settle {
+            None if unexplained && !shown_paused && !owed => {
+                (settle, owed) = (Some(now + HOLD_WAIT), true);
+                continue;
+            }
+            Some(until) if unexplained && now < until => continue,
+            _ => settle = None,
+        }
+        let go = if std::mem::take(&mut owed) { due(Change::Major, &mut shown) } else { due(classify(&before, &t.last), &mut shown) };
+        if go {
+            shown_paused = t.last.paused.is_some();
             on(t.last.clone());
         }
     }
@@ -699,7 +741,7 @@ pub async fn watch(id: String, name: String, target: Target, http: reqwest::Clie
             },
         };
         let Err(e) = res;
-        (t.last.online, t.last.stalled) = (false, None); // the error below says more than a stall would
+        (t.last.online, t.last.stalled, t.last.paused) = (false, None, None); // the error below says more
         t.last.error = Some(if e.contains("no machine") || e.starts_with("CNCjs") {
             e
         } else {
@@ -753,7 +795,13 @@ mod tests {
         workflow_state(&mut s, "running");
         assert_eq!((s.machine.as_str(), s.pos.as_deref(), s.feed, s.spindle), ("Run", Some("X1.000 Y2.500 Z-3.000"), Some(800.0), Some(12000.0)));
         assert_eq!((s.file.as_deref(), s.progress, s.remaining_min, s.job), (Some("Pedal0Flute.nc"), Some(25.0), Some(2.0), Some(Job::Running)));
-        assert_eq!(s.lines, Some(Lines { sent: 53, received: 50, total: 200 }));
+        assert_eq!((s.lines, s.hold.as_deref()), (Some(Lines { sent: 53, received: 50, total: 200 }), None));
+        sender_status(&mut s, &json!({"total":200,"sent":53,"received":50,"hold":true,"holdReason":{"err":"error:2 (Bad number format)"}}));
+        assert_eq!(s.hold.as_deref(), Some("error:2 (Bad number format)"));
+        sender_status(&mut s, &json!({"total":200,"hold":true,"holdReason":{"data":"M6"}}));
+        assert_eq!(s.hold.as_deref(), Some("M6 tool change"));
+        sender_status(&mut s, &json!({"total":200,"hold":false,"holdReason":null}));
+        assert_eq!(s.hold, None);
     }
 
     #[test]
@@ -837,7 +885,7 @@ mod tests {
         t.apply(&run(45, 40), at(59));
         assert_eq!(t.last.stalled, None);
         assert_eq!(t.apply(&run(45, 40), at(60)), Change::Major);
-        assert_eq!(t.last.stalled, Some(StalledAt { line: 40, sent: 45, total: 100 })); // stopped after line 40
+        assert_eq!(t.last.stalled, Some(LineAt { line: 40, sent: 45, total: 100 })); // stopped after line 40
         // Either count moving clears it: a line sent, or one acknowledged.
         assert_eq!(t.apply(&run(46, 40), at(61)), Change::Major);
         assert_eq!(t.last.stalled, None);
@@ -851,12 +899,14 @@ mod tests {
         t.apply(&lines(None, 46, 41, 100), at(201));
         assert_eq!((t.last.state.as_str(), t.last.stalled), ("cancelled", None));
 
-        // A paused job stands still on purpose.
+        // A paused job stands still on purpose, and says where it is.
         t.apply(&lines(Some(Job::Paused), 46, 41, 100), at(300));
         t.apply(&lines(Some(Job::Paused), 46, 41, 100), at(900));
         assert_eq!(t.last.stalled, None);
+        assert_eq!(t.last.paused, Some(Pause { at: Some(LineAt { line: 41, sent: 46, total: 100 }), reason: None }));
         // Every line acknowledged: the controller is only finishing its last moves.
         t.apply(&run(100, 100), at(1000));
+        assert_eq!(t.last.paused, None); // resumed
         t.apply(&run(100, 100), at(2000));
         assert_eq!(t.last.stalled, None);
         // The sender losing the machine is its own error, not a stall.
@@ -990,6 +1040,56 @@ mod tests {
         let again = at((Some(41), Some(41.0), "printing"));
         let ended = at((None, Some(41.0), "cancelled"));
         assert!(stalled < moving && moving < again && again < ended, "{steps:?}");
+    }
+
+    /// gSender says "paused" before why: the pause reaches the UI (and the alert) with the reason and the line.
+    #[tokio::test]
+    async fn gsender_pause_carries_line_and_reason() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut ws = accept_async(s).await.unwrap();
+            let mut got = vec![];
+            ws.send(Message::text(r#"0{"sid":"s","pingInterval":25000,"pingTimeout":60000}"#)).await.unwrap();
+            while let Some(Ok(Message::Text(m))) = ws.next().await {
+                let m = m.to_string();
+                got.push(m.clone());
+                match parse(&m) {
+                    Packet::Connect => ws.send(Message::text(r#"40{"sid":"x"}"#)).await.unwrap(),
+                    Packet::Event(n, _) if n == "list" => ws.send(Message::text(r#"42["serialport:list",[],[],[]]"#)).await.unwrap(),
+                    Packet::Event(n, _) if n == "addclient" => {
+                        for e in [
+                            r#"42["controller:state","Grbl",{"status":{"activeState":"Run"}}]"#,
+                            r#"42["sender:status",{"name":"part.nc","total":100,"sent":80,"received":80}]"#,
+                            r#"42["workflow:state","running"]"#,
+                        ] {
+                            ws.send(Message::text(e)).await.unwrap();
+                        }
+                        sleep(Duration::from_millis(200)).await;
+                        ws.send(Message::text(r#"42["workflow:state","paused"]"#)).await.unwrap();
+                        sleep(Duration::from_millis(300)).await; // the reason follows with the next status
+                        ws.send(Message::text(r#"42["sender:status",{"name":"part.nc","total":100,"sent":81,"received":80,"hold":true,"holdReason":{"err":"error:2 (Bad number format)"}}]"#)).await.unwrap();
+                        return (got, ws);
+                    }
+                    _ => {}
+                }
+            }
+            panic!("client went away");
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let target = Target { app: App::Gsender, url: format!("http://127.0.0.1:{port}"), login: None, machine: Some("10.1.0.217".into()), stall: Arc::new(|| Duration::ZERO) };
+        let task = tokio::spawn(watch("g".into(), "3030".into(), target, reqwest::Client::new(), move |s| { let _ = tx.send(s); }));
+        let (got, _ws) = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        let mut seen = vec![];
+        while let Ok(Some(s)) = timeout(Duration::from_millis(300), rx.recv()).await {
+            seen.push(s);
+        }
+        task.abort();
+        assert_eq!(got, ["40", r#"42["list"]"#, r#"42["addclient","10.1.0.217"]"#]); // listened, sent nothing else
+        let first = seen.iter().find(|s| s.state == "paused").expect("no pause");
+        let want = Pause { at: Some(LineAt { line: 80, sent: 81, total: 100 }), reason: Some("error:2 (Bad number format)".into()) };
+        assert_eq!(first.paused.as_ref(), Some(&want));
     }
 
     /// A fake CNCjs 1.14 (no `attach`): `open` goes out only for the port it reports open.

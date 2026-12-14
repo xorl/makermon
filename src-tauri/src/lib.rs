@@ -743,8 +743,12 @@ async fn sheet_loop(app: AppHandle) {
 }
 
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
-    if matches!(p.kind, shop::PlugKind::Kasa) {
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), kasa(p)).await;
+    let local = match p.kind {
+        shop::PlugKind::Kasa => Some(tokio::time::timeout(std::time::Duration::from_secs(5), kasa(p)).await),
+        shop::PlugKind::Wiz => Some(tokio::time::timeout(std::time::Duration::from_secs(5), wiz(p)).await),
+        _ => None,
+    };
+    if let Some(answer) = local {
         return answer.unwrap_or_else(|_| Err("no answer within 5 s".into())).map_err(|e| format!("{}: {e}", p.host.trim()));
     }
     let url = shop::url(p)?;
@@ -763,6 +767,22 @@ async fn kasa(p: &shop::Plug) -> Result<(), String> {
     let mut reply = vec![0; len];
     s.read_exact(&mut reply).await.map_err(|e| e.to_string())?;
     shop::kasa_reply(&reply)
+}
+
+/// One WiZ request over UDP. A datagram can get lost, so it's resent every second until the plug answers
+/// (setting the same state twice is harmless); the caller's 5 s timeout ends it.
+async fn wiz(p: &shop::Plug) -> Result<(), String> {
+    let s = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
+    s.connect(shop::wiz_addr(p)?).await.map_err(|e| e.to_string())?;
+    let req = shop::wiz_request(p.on);
+    let mut buf = [0u8; 2048];
+    loop {
+        s.send(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        if let Ok(got) = tokio::time::timeout(std::time::Duration::from_secs(1), s.recv(&mut buf)).await {
+            let n = got.map_err(|e| e.to_string())?;
+            return shop::wiz_reply(&buf[..n]);
+        }
+    }
 }
 
 /// "line X of Y", plus lines that went out without an answer: where to restart a sender's job from.

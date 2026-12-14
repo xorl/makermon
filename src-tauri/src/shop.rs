@@ -65,6 +65,9 @@ pub enum PlugKind {
     /// TP-Link Kasa plugs that switch without a login (HS103, HS105, EP10, KP115, KP125): local protocol on TCP
     /// 9999. Tapo plugs and the Matter "M" models need the TP-Link account and are not supported.
     Kasa,
+    /// WiZ plugs (also sold as Philips "connected by WiZ"): JSON over UDP 38899. Needs "Allow local
+    /// communication" turned on in the WiZ app; no login.
+    Wiz,
     /// Any URL fetched with GET (e.g. a Home Assistant webhook with GET allowed)
     Url,
 }
@@ -120,6 +123,7 @@ pub fn url(p: &Plug) -> Result<String, String> {
         PlugKind::Shelly1 => format!("http://{h}/relay/0?turn={}", if p.on { "on" } else { "off" }),
         PlugKind::Tasmota => format!("http://{h}/cm?cmnd=Power%20{}", if p.on { "On" } else { "Off" }),
         PlugKind::Kasa => return Err("Kasa plugs don't use a URL".into()),
+        PlugKind::Wiz => return Err("WiZ plugs don't use a URL".into()),
         PlugKind::Url => unreachable!(),
     })
 }
@@ -164,6 +168,31 @@ pub fn kasa_reply(data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Where to send: WiZ always listens on UDP 38899, so a port in the address is a mistake.
+pub fn wiz_addr(p: &Plug) -> Result<String, String> {
+    let h = host(p)?;
+    if h.contains(':') {
+        return Err("WiZ plug: just the IP, without a port, e.g. 192.168.1.40".into());
+    }
+    Ok(format!("{h}:38899"))
+}
+
+pub fn wiz_request(on: bool) -> String {
+    format!(r#"{{"method":"setState","params":{{"state":{on}}}}}"#)
+}
+
+/// Checks the plug's reply: `{"method":"setState","result":{"success":true}}` means it switched.
+pub fn wiz_reply(data: &[u8]) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_slice(data).map_err(|_| "WiZ plug sent an answer it couldn't read".to_string())?;
+    if let Some(e) = v.get("error") {
+        return Err(format!("WiZ plug refused ({})", e.get("message").and_then(serde_json::Value::as_str).unwrap_or("error")));
+    }
+    match v.pointer("/result/success").and_then(serde_json::Value::as_bool) {
+        Some(true) => Ok(()),
+        _ => Err("WiZ plug didn't confirm the switch".into()),
+    }
+}
+
 /// Add run time; returns the tasks that just became due.
 pub fn tick(shop: &mut Shop, dh: f64) -> Vec<String> {
     let before = shop.hours;
@@ -185,6 +214,7 @@ pub fn validate(s: &Shop) -> Result<(), String> {
 pub fn check(p: &Plug) -> Result<(), String> {
     match p.kind {
         PlugKind::Kasa => kasa_addr(p).map(drop),
+        PlugKind::Wiz => wiz_addr(p).map(drop),
         _ => url(p).map(drop),
     }
 }
@@ -413,6 +443,17 @@ mod tests {
         let shop = |pl: Plug| Shop { plugs: vec![pl], ..Default::default() };
         assert!(validate(&shop(p(PlugKind::Kasa, "10.0.0.5"))).is_ok()); // saved without a URL
         assert!(validate(&shop(p(PlugKind::Kasa, "10.0.0.5:9999"))).is_err());
+        assert!(validate(&shop(p(PlugKind::Wiz, "10.0.0.6"))).is_ok());
+
+        assert!(url(&p(PlugKind::Wiz, "10.0.0.6")).is_err());
+        assert_eq!(wiz_addr(&p(PlugKind::Wiz, "10.0.0.6")).unwrap(), "10.0.0.6:38899");
+        assert!(wiz_addr(&p(PlugKind::Wiz, "10.0.0.6:38899")).is_err());
+        assert_eq!(wiz_request(true), r#"{"method":"setState","params":{"state":true}}"#);
+        assert_eq!(wiz_request(false), r#"{"method":"setState","params":{"state":false}}"#);
+        assert!(wiz_reply(br#"{"method":"setState","env":"pro","result":{"success":true}}"#).is_ok());
+        assert!(wiz_reply(br#"{"method":"setState","env":"pro","error":{"code":-32600,"message":"Invalid Request"}}"#).is_err());
+        assert!(wiz_reply(br#"{"method":"setState","result":{}}"#).is_err());
+        assert!(wiz_reply(b"not json").is_err());
 
         let mut s = Shop { tasks: vec![Task { name: "lube".into(), every: 10.0, last: 0.0 }], ..Default::default() };
         assert!(tick(&mut s, 9.9).is_empty());

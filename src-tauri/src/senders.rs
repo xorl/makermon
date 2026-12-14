@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
-use crate::printers::{Status, MIN_JOB};
+use crate::printers::{StalledAt, Status, MIN_JOB};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -116,18 +116,18 @@ struct Stall {
 }
 
 impl Stall {
-    /// True once the sent and received counts of a running job have stood still for `after`. A paused job is
-    /// meant to stand still, and one with every line acknowledged is only finishing its last moves.
-    fn check(&mut self, running: bool, lines: Option<Lines>, now: Instant) -> bool {
+    /// Where a running job stopped, once its sent and received counts have stood still for `after`. A paused
+    /// job is meant to stand still, and one with every line acknowledged is only finishing its last moves.
+    fn check(&mut self, running: bool, lines: Option<Lines>, now: Instant) -> Option<StalledAt> {
         let Some(l) = lines.filter(|l| running && !self.after.is_zero() && l.received < l.total) else {
             (self.lines, self.since) = (None, None);
-            return false;
+            return None;
         };
         let counts = Some((l.sent, l.received));
         if self.lines != counts {
             (self.lines, self.since) = (counts, Some(now));
         }
-        self.since.is_some_and(|t| now - t >= self.after)
+        self.since.filter(|&t| now - t >= self.after).map(|_| StalledAt { line: l.received, sent: l.sent, total: l.total })
     }
 }
 
@@ -699,7 +699,7 @@ pub async fn watch(id: String, name: String, target: Target, http: reqwest::Clie
             },
         };
         let Err(e) = res;
-        (t.last.online, t.last.stalled) = (false, false); // the error below says more than a stall would
+        (t.last.online, t.last.stalled) = (false, None); // the error below says more than a stall would
         t.last.error = Some(if e.contains("no machine") || e.starts_with("CNCjs") {
             e
         } else {
@@ -835,39 +835,39 @@ mod tests {
 
         t.apply(&run(45, 40), at(0));
         t.apply(&run(45, 40), at(59));
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
         assert_eq!(t.apply(&run(45, 40), at(60)), Change::Major);
-        assert!(t.last.stalled);
+        assert_eq!(t.last.stalled, Some(StalledAt { line: 40, sent: 45, total: 100 })); // stopped after line 40
         // Either count moving clears it: a line sent, or one acknowledged.
         assert_eq!(t.apply(&run(46, 40), at(61)), Change::Major);
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
         t.apply(&run(46, 40), at(121));
-        assert!(t.last.stalled);
+        assert!(t.last.stalled.is_some());
         t.apply(&run(46, 41), at(122));
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
         // The job ending clears it.
         t.apply(&run(46, 41), at(200));
-        assert!(t.last.stalled);
+        assert!(t.last.stalled.is_some());
         t.apply(&lines(None, 46, 41, 100), at(201));
-        assert_eq!((t.last.state.as_str(), t.last.stalled), ("cancelled", false));
+        assert_eq!((t.last.state.as_str(), t.last.stalled), ("cancelled", None));
 
         // A paused job stands still on purpose.
         t.apply(&lines(Some(Job::Paused), 46, 41, 100), at(300));
         t.apply(&lines(Some(Job::Paused), 46, 41, 100), at(900));
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
         // Every line acknowledged: the controller is only finishing its last moves.
         t.apply(&run(100, 100), at(1000));
         t.apply(&run(100, 100), at(2000));
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
         // The sender losing the machine is its own error, not a stall.
         t.apply(&run(50, 45), at(3000));
         t.apply(&Snap { connected: false, ..run(50, 45) }, at(4000));
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
         // Off.
         t.stall.after = Duration::ZERO;
         t.apply(&run(60, 55), at(5000));
         t.apply(&run(60, 55), at(9000));
-        assert!(!t.last.stalled);
+        assert_eq!(t.last.stalled, None);
     }
 
     /// A fake gSender in remote mode with `open` connected: MakerMon may only ask for the port list and to be
@@ -981,14 +981,14 @@ mod tests {
         }
         task.abort();
         assert_eq!(got, ["40", r#"42["list"]"#, r#"42["addclient","10.1.0.217"]"#]); // listened, sent nothing else
-        // Each status as (stalled, progress, state), repeats dropped.
-        let mut steps: Vec<_> = seen.iter().map(|s| (s.stalled, s.progress, s.state.as_str())).collect();
+        // Each status as (stopped at line, progress, state), repeats dropped.
+        let mut steps: Vec<_> = seen.iter().map(|s| (s.stalled.map(|a| a.line), s.progress, s.state.as_str())).collect();
         steps.dedup();
         let at = |w| steps.iter().position(|&s| s == w).unwrap_or_else(|| panic!("no {w:?} in {steps:?}"));
-        let stalled = at((true, Some(40.0), "printing"));
-        let moving = at((false, Some(41.0), "printing"));
-        let again = at((true, Some(41.0), "printing"));
-        let ended = at((false, Some(41.0), "cancelled"));
+        let stalled = at((Some(40), Some(40.0), "printing"));
+        let moving = at((None, Some(41.0), "printing"));
+        let again = at((Some(41), Some(41.0), "printing"));
+        let ended = at((None, Some(41.0), "cancelled"));
         assert!(stalled < moving && moving < again && again < ended, "{steps:?}");
     }
 

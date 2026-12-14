@@ -17,7 +17,7 @@
   type Status = {
     id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
     remaining_min?: number; layer?: string; nozzle?: number; bed?: number; error?: string;
-    pos?: string; feed?: number; spindle?: number; stalled?: boolean;
+    pos?: string; feed?: number; spindle?: number; stalled?: { line: number; sent: number; total: number } | null;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
   type Form = { kind: Kind | App | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; user: string; machine: string; secret: string; port: number; udp: boolean; camera_url: string };
@@ -737,7 +737,7 @@
       <dt>ADDR</dt><dd class="dim">{where(d)}</dd>
     </dl>
     {#if s?.error}<div class="err">! {s.error} <button class="link" disabled={retrying[d.id]} onclick={(e) => { e.stopPropagation(); retry(d); }}>{retrying[d.id] ? '[ retrying… ]' : '[ retry ]'}</button></div>{/if}
-    {#if s?.stalled}<div class="warn">⚠ shown as running, but no G-code lines have moved for {cfg.sender_stall_s} s: check the controller's connection</div>{/if}
+    {#if s?.stalled}<div class="warn">⚠ stopped at line {s.stalled.line} of {s.stalled.total}: shown as running, but no G-code lines have moved for {cfg.sender_stall_s} s. Check the controller's connection</div>{/if}
     {#if dueTasks(d.id).length}<div class="warn">⚙ maintenance due: {dueTasks(d.id).map((t) => t.name).join(', ')}</div>{/if}
   {/snippet}
 

@@ -476,16 +476,14 @@ fn on_status(app: &AppHandle, new: Status) {
     match walk {
         Some(shop::Alert::BedCool(t)) => notify(app, Ev::BedCool, format!("{}: bed cooled to {t:.0}°", new.name), "Ready to remove the part".into()),
         // Already alerted below, and sooner, for a sender whose line counts stopped.
-        Some(shop::Alert::Stalled(m)) if !new.stalled => {
+        Some(shop::Alert::Stalled(m)) if new.stalled.is_none() => {
             let what = new.file.clone().unwrap_or_default();
             alert(app, Ev::Stuck, format!("{} may be stuck", new.name), format!("No progress for {m} min · {what}"), Some(new.id.clone()));
         }
         _ => {}
     }
-    if new.stalled && !prev.stalled {
-        let what = new.file.clone().map(|f| format!(" · {f}")).unwrap_or_default();
-        let body = format!("Shown as running, but no G-code lines have gone out or come back. Check the controller's connection.{what}");
-        alert(app, Ev::Stuck, format!("{} may be stuck", new.name), body, Some(new.id.clone()));
+    if let Some(at) = new.stalled.filter(|_| prev.stalled.is_none()) {
+        alert(app, Ev::Stuck, format!("{} may be stuck", new.name), stall_text(&at, new.file.as_deref()), Some(new.id.clone()));
     }
     if let Some(m) = printers::milestone(&prev, &new, &marks) {
         let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
@@ -743,6 +741,16 @@ async fn sheet_loop(app: AppHandle) {
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
     let url = shop::url(p)?;
     http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
+}
+
+/// The stall alert's text: where the job stopped, so it can be restarted from that line.
+fn stall_text(at: &printers::StalledAt, file: Option<&str>) -> String {
+    let unanswered = match at.sent.saturating_sub(at.line) {
+        0 => String::new(),
+        n => format!(" ({n} more sent, never acknowledged)"),
+    };
+    let file = file.map(|f| format!(" · {f}")).unwrap_or_default();
+    format!("Stopped at line {} of {}{unanswered}, though still shown as running. Check the controller's connection.{file}", at.line, at.total)
 }
 
 fn notify(app: &AppHandle, ev: Ev, title: String, body: String) {
@@ -1680,6 +1688,14 @@ mod tests {
         assert_eq!(old.discord, Some(false));
         assert!(!old.discord_events.as_ref().unwrap().stuck);
         assert!(!serde_json::to_string(&old).unwrap().contains("discord")); // and never written back
+    }
+
+    #[test]
+    fn stall_alert_names_the_line() {
+        let at = |line, sent| super::printers::StalledAt { line, sent, total: 144814 };
+        assert_eq!(super::stall_text(&at(76590, 76590), Some("brake.nc")),
+            "Stopped at line 76590 of 144814, though still shown as running. Check the controller's connection. · brake.nc");
+        assert!(super::stall_text(&at(76590, 76594), None).contains("line 76590 of 144814 (4 more sent, never acknowledged)"));
     }
 
     #[test]

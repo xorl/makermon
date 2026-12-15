@@ -41,6 +41,26 @@ pub struct Status {
     pub pos: Option<String>,
     pub feed: Option<f64>,
     pub spindle: Option<f64>,
+    /// Watched through a sender: it shows the job running, but no lines have gone out or come back for the
+    /// `sender_stall_s` setting. Where it stopped.
+    pub stalled: Option<LineAt>,
+    /// Watched through a sender: where a paused job stopped, and the sender's reason (an error, M0, a tool change).
+    pub paused: Option<Pause>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Pause {
+    pub at: Option<LineAt>,
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineAt {
+    /// Last line the controller acknowledged: where the job stopped, for the sender's "start from line".
+    pub line: u64,
+    /// Lines sent; more than `line` when some went out but never got an answer.
+    pub sent: u64,
+    pub total: u64,
 }
 
 /// Which state changes are worth a notification.

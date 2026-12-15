@@ -175,12 +175,15 @@ struct Settings {
     bed_cool: u8,
     /// Alert when a running job shows no progress for this many minutes. 0 = off.
     stall_min: u16,
+    /// Alert when a job watched through gSender or CNCjs shows running but its sent/received line counts stand
+    /// still this many seconds (the controller stopped answering). 0 = off, else 10-3600.
+    sender_stall_s: u16,
     /// Progress % to notify at. 100 = the "finished" notice; failures/cancels/alarms always notify.
     milestones: Vec<u8>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { notify: true, notifiers: vec![], discord: None, discord_events: None, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, milestones: vec![100] }
+        Self { notify: true, notifiers: vec![], discord: None, discord_events: None, tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, notified_release: String::new(), bed_cool: 35, stall_min: 30, sender_stall_s: 60, milestones: vec![100] }
     }
 }
 
@@ -446,7 +449,9 @@ fn start(app: &AppHandle, d: Device) {
         }
         Device::Sender { id, name, app: kind, url, user, machine, .. } => {
             let login = user.map(|u| (u, get_secret(&device_key(&id)).unwrap_or_default()));
-            let target = senders::Target { app: kind, url, login, machine };
+            let a = app.clone();
+            let stall = std::sync::Arc::new(move || std::time::Duration::from_secs(a.state::<Mon>().settings.lock().unwrap().sender_stall_s.into()));
+            let target = senders::Target { app: kind, url, login, machine, stall };
             spawn(senders::watch(id, name, target, app.state::<Mon>().http.clone(), on))
         }
     };
@@ -470,18 +475,26 @@ fn on_status(app: &AppHandle, new: Status) {
     }
     match walk {
         Some(shop::Alert::BedCool(t)) => notify(app, Ev::BedCool, format!("{}: bed cooled to {t:.0}°", new.name), "Ready to remove the part".into()),
-        Some(shop::Alert::Stalled(m)) => {
+        // Already alerted below, and sooner, for a sender whose line counts stopped.
+        Some(shop::Alert::Stalled(m)) if new.stalled.is_none() => {
             let what = new.file.clone().unwrap_or_default();
             alert(app, Ev::Stuck, format!("{} may be stuck", new.name), format!("No progress for {m} min · {what}"), Some(new.id.clone()));
         }
-        None => {}
+        _ => {}
+    }
+    if let Some(at) = new.stalled.filter(|_| prev.stalled.is_none()) {
+        alert(app, Ev::Stuck, format!("{} may be stuck", new.name), stall_text(&at, new.file.as_deref()), Some(new.id.clone()));
     }
     if let Some(m) = printers::milestone(&prev, &new, &marks) {
         let eta = new.remaining_min.map(|r| format!(" · {}h{:02}m left", r as u64 / 60, r as u64 % 60)).unwrap_or_default();
         notify(app, Ev::Progress, format!("{} at {m}%", new.name), format!("{}{eta}", new.file.unwrap_or_default()));
     } else if let Some(verb) = printers::transition(&prev.state, &new.state) {
         if let Some(ev) = Ev::from_verb(verb).filter(|&e| e != Ev::Finished || marks.contains(&100)) {
-            alert(app, ev, format!("{} {verb}", new.name), new.file.unwrap_or_default(), Some(new.id.clone())); // with a camera photo on Discord
+            let body = match (&new.paused, ev) {
+                (Some(p), Ev::Paused) => pause_text(p, new.file.as_deref()),
+                _ => new.file.unwrap_or_default(),
+            };
+            alert(app, ev, format!("{} {verb}", new.name), body, Some(new.id.clone())); // with a camera photo on Discord
         }
     }
 }
@@ -732,6 +745,28 @@ async fn sheet_loop(app: AppHandle) {
 async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
     let url = shop::url(p)?;
     http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
+}
+
+/// "line X of Y", plus lines that went out without an answer: where to restart a sender's job from.
+fn line_text(at: &printers::LineAt) -> String {
+    match at.sent.saturating_sub(at.line) {
+        0 => format!("line {} of {}", at.line, at.total),
+        n => format!("line {} of {} ({n} more sent, never acknowledged)", at.line, at.total),
+    }
+}
+
+/// The stall alert's text: where the job stopped, so it can be restarted from that line.
+fn stall_text(at: &printers::LineAt, file: Option<&str>) -> String {
+    let file = file.map(|f| format!(" · {f}")).unwrap_or_default();
+    format!("Stopped at {}, though still shown as running. Check the controller's connection.{file}", line_text(at))
+}
+
+/// A sender's pause: where, and why it says it paused ("error:2 (Bad number format)", "M6 tool change").
+fn pause_text(p: &printers::Pause, file: Option<&str>) -> String {
+    let at = p.at.as_ref().map(|a| format!("Paused at {}", line_text(a))).unwrap_or_else(|| "Paused".into());
+    let why = p.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+    let file = file.map(|f| format!(" · {f}")).unwrap_or_default();
+    format!("{at}{why}{file}")
 }
 
 fn notify(app: &AppHandle, ev: Ev, title: String, body: String) {
@@ -1294,14 +1329,22 @@ fn get_settings(app: AppHandle, mon: State<Mon>) -> Settings {
     s
 }
 
-#[tauri::command]
-fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
-    if settings.milestones.iter().any(|&m| m == 0 || m > 100) {
+fn check_settings(s: &Settings) -> Result<(), String> {
+    if s.milestones.iter().any(|&m| m == 0 || m > 100) {
         return Err("milestones must be between 1 and 100".into());
     }
-    if settings.bed_cool > 60 || settings.stall_min > 1440 {
+    if s.bed_cool > 60 || s.stall_min > 1440 {
         return Err("bed cool-down is 0-60 °C, stall time 0-1440 min".into());
     }
+    if matches!(s.sender_stall_s, 1..10 | 3601..) {
+        return Err("sender stall time is 10-3600 s (0 turns it off)".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_settings(app: AppHandle, mut settings: Settings) -> Result<(), String> {
+    check_settings(&settings)?;
     settings.milestones.sort_unstable();
     settings.milestones.dedup();
     let al = app.autolaunch();
@@ -1661,6 +1704,26 @@ mod tests {
         assert_eq!(old.discord, Some(false));
         assert!(!old.discord_events.as_ref().unwrap().stuck);
         assert!(!serde_json::to_string(&old).unwrap().contains("discord")); // and never written back
+    }
+
+    #[test]
+    fn stall_alert_names_the_line() {
+        let at = |line, sent| super::printers::LineAt { line, sent, total: 144814 };
+        assert_eq!(super::stall_text(&at(76590, 76590), Some("brake.nc")),
+            "Stopped at line 76590 of 144814, though still shown as running. Check the controller's connection. · brake.nc");
+        assert!(super::stall_text(&at(76590, 76594), None).contains("line 76590 of 144814 (4 more sent, never acknowledged)"));
+        let pause = |at, reason: Option<&str>| super::printers::Pause { at, reason: reason.map(Into::into) };
+        assert_eq!(super::pause_text(&pause(Some(at(76580, 76580)), Some("error:2 (Bad number format)")), Some("brake.nc")),
+            "Paused at line 76580 of 144814: error:2 (Bad number format) · brake.nc");
+        assert_eq!(super::pause_text(&pause(None, Some("M6 tool change")), None), "Paused: M6 tool change");
+    }
+
+    #[test]
+    fn settings_ranges() {
+        let with = |sender_stall_s| super::check_settings(&super::Settings { sender_stall_s, ..Default::default() });
+        assert!(with(0).is_ok() && with(10).is_ok() && with(3600).is_ok()); // 0 = off
+        assert!(with(5).is_err() && with(3601).is_err());
+        assert!(super::check_settings(&super::Settings { milestones: vec![0], ..Default::default() }).is_err());
     }
 
     #[test]

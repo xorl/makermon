@@ -17,7 +17,8 @@
   type Status = {
     id: string; name: string; online: boolean; state: string; file?: string; progress?: number;
     remaining_min?: number; layer?: string; nozzle?: number; bed?: number; error?: string;
-    pos?: string; feed?: number; spindle?: number;
+    pos?: string; feed?: number; spindle?: number; stalled?: { line: number; sent: number; total: number } | null;
+    paused?: { at?: { line: number; sent: number; total: number } | null; reason?: string | null } | null;
   };
   type Found = { kind: Kind; name: string; host: string; serial?: string; url?: string; model?: string };
   type Form = { kind: Kind | App | 'fluidnc' | 'genmitsu' | ''; name: string; host: string; serial: string; url: string; user: string; machine: string; secret: string; port: number; udp: boolean; camera_url: string };
@@ -61,8 +62,8 @@
   let nAdd = $state('');
   // Mirrors Settings in lib.rs; always saved whole.
   type Events = { finished: boolean; progress: boolean; failed: boolean; cancelled: boolean; paused: boolean; alarm: boolean; stuck: boolean; bed_cool: boolean; maintenance: boolean; plug: boolean };
-  type Settings = { notify: boolean; notifiers: Notifier[]; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; milestones: number[] };
-  let cfg = $state<Settings>({ notify: true, notifiers: [], tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, milestones: [100] });
+  type Settings = { notify: boolean; notifiers: Notifier[]; tray: boolean; hide_dock: boolean; close_to_tray: boolean; autostart: boolean; start_minimized: boolean; check_updates: boolean; bed_cool: number; stall_min: number; sender_stall_s: number; milestones: number[] };
+  let cfg = $state<Settings>({ notify: true, notifiers: [], tray: true, hide_dock: false, close_to_tray: true, autostart: false, start_minimized: false, check_updates: true, bed_cool: 35, stall_min: 30, sender_stall_s: 60, milestones: [100] });
   const isMac = navigator.userAgent.includes('Mac');
   // 'custom' with only 100 ticked is the same data as 'finish': the radio is UI state, set once from settings.
   let alertMode = $state<'off' | 'finish' | 'custom'>('finish');
@@ -627,7 +628,7 @@
     ['cancelled', 'job cancelled', true, null],
     ['paused', 'job paused', true, null],
     ['alarm', 'CNC alarm', true, null],
-    ['stuck', 'job stuck', true, cfg.stall_min ? null : 'off in walk-away alerts'],
+    ['stuck', 'job stuck', true, cfg.stall_min || cfg.sender_stall_s ? null : 'off in walk-away alerts'],
     ['bed_cool', 'bed cooled', false, cfg.bed_cool ? null : 'off in walk-away alerts'],
     ['maintenance', 'maintenance due', false, null],
     ['plug', 'smart plug failed', false, null],
@@ -737,6 +738,8 @@
       <dt>ADDR</dt><dd class="dim">{where(d)}</dd>
     </dl>
     {#if s?.error}<div class="err">! {s.error} <button class="link" disabled={retrying[d.id]} onclick={(e) => { e.stopPropagation(); retry(d); }}>{retrying[d.id] ? '[ retrying… ]' : '[ retry ]'}</button></div>{/if}
+    {#if s?.paused && (s.paused.at || s.paused.reason)}<div class="warn">⏸ paused{#if s.paused.at} at line {s.paused.at.line} of {s.paused.at.total}{/if}{#if s.paused.reason}: {s.paused.reason}{/if}</div>{/if}
+    {#if s?.stalled}<div class="warn">⚠ stopped at line {s.stalled.line} of {s.stalled.total}: shown as running, but no G-code lines have moved for {cfg.sender_stall_s} s. Check the controller's connection</div>{/if}
     {#if dueTasks(d.id).length}<div class="warn">⚙ maintenance due: {dueTasks(d.id).map((t) => t.name).join(', ')}</div>{/if}
   {/snippet}
 
@@ -1350,6 +1353,12 @@
             job shows no progress for
             <input type="number" min="1" max="1440" value={cfg.stall_min || 30} disabled={!cfg.notify || !cfg.stall_min} aria-label="Stall minutes" onchange={(e) => saveSettings({ stall_min: Number(e.currentTarget.value) })} />
             min <span class="dim">(clog, frozen host; progress, layer and CNC position all count as movement)</span>
+          </label>
+          <label class="btns">
+            <input type="checkbox" checked={cfg.sender_stall_s > 0} disabled={!cfg.notify} onchange={() => saveSettings({ sender_stall_s: cfg.sender_stall_s ? 0 : 60 })} />
+            gSender / CNCjs job sends no G-code lines for
+            <input type="number" min="10" max="3600" value={cfg.sender_stall_s || 60} disabled={!cfg.notify || !cfg.sender_stall_s} aria-label="Sender stall seconds" onchange={(e) => saveSettings({ sender_stall_s: Number(e.currentTarget.value) })} />
+            s <span class="dim">(controller stopped answering; raise it if very slow, long moves false-alarm)</span>
           </label>
         </div>
         <div><button onclick={() => invoke('test_notify').then(() => (msg = 'test notification sent')).catch(fail)}>[ send test ]</button> <span class="dim">(desktop, and every service that's on)</span></div>

@@ -82,14 +82,14 @@
   let log = $state<{ text: string; ok: boolean }[]>([]);
   const sel = $derived(devices.find((d) => d.id === selected));
   // Workshop extras per device (shop.rs): run hours + maintenance, macros, smart-plug rules.
-  type Plug = { event: 'start' | 'end' | 'alarm'; kind: 'shelly' | 'shelly1' | 'tasmota' | 'url'; host: string; on: boolean; delay: number };
+  type Plug = { event: 'start' | 'end' | 'alarm'; kind: 'shelly' | 'shelly1' | 'tasmota' | 'kasa' | 'url'; host: string; on: boolean; delay: number };
   type Shop = { hours: number; tasks: { name: string; every: number; last: number }[]; macros: { name: string; gcode: string }[]; plugs: Plug[] };
   let shops = $state<Record<string, Shop>>({});
   let newTask = $state({ name: '', every: 50 });
   let newMacro = $state({ name: '', gcode: '' });
   let newPlug = $state<Plug>({ event: 'start', kind: 'shelly', host: '', on: true, delay: 0 });
   const EVENTS = { start: 'job starts', end: 'job ends (any reason)', alarm: 'job fails / alarm' } as const;
-  const PLUGS = { shelly: 'Shelly (Gen2/3/4, Plus, Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', url: 'custom URL (GET)' } as const;
+  const PLUGS = { shelly: 'Shelly (Gen2/3/4, Plus, Pro)', shelly1: 'Shelly Gen1', tasmota: 'Tasmota', kasa: 'Kasa (HS103, EP10, KP115…)', url: 'custom URL (GET)' } as const;
   let gridLive = $state(false);
   // Job history (history.jsonl): one record per finished job.
   type Job = { device: string; name: string; file: string; start: number; end: number; run_s: number; result: string; partial: boolean; project?: string };

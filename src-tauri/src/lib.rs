@@ -742,7 +742,8 @@ async fn sheet_loop(app: AppHandle) {
     }
 }
 
-async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
+/// Switches a plug. Ok: what the plug answered.
+async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<String, String> {
     let local = match p.kind {
         shop::PlugKind::Kasa => Some(tokio::time::timeout(std::time::Duration::from_secs(5), kasa(p)).await),
         shop::PlugKind::Wiz => Some(tokio::time::timeout(std::time::Duration::from_secs(5), wiz(p)).await),
@@ -752,11 +753,14 @@ async fn fire(http: &reqwest::Client, p: &shop::Plug) -> Result<(), String> {
         return answer.unwrap_or_else(|_| Err("no answer within 5 s".into())).map_err(|e| format!("{}: {e}", p.host.trim()));
     }
     let url = shop::url(p)?;
-    http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.and_then(|r| r.error_for_status()).map(drop).map_err(|e| format!("{}: {e}", p.host))
+    let r = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.map_err(|e| format!("{}: {e}", p.host))?;
+    let status = r.status();
+    let answer = shop::http_answer(&status.to_string(), &r.text().await.unwrap_or_default());
+    if status.is_success() { Ok(answer) } else { Err(format!("{}: {answer}", p.host)) }
 }
 
 /// One Kasa request over TCP; the reply comes back framed the same way, with a 4-byte length first.
-async fn kasa(p: &shop::Plug) -> Result<(), String> {
+async fn kasa(p: &shop::Plug) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = tokio::net::TcpStream::connect(shop::kasa_addr(p)?).await.map_err(|e| e.to_string())?;
     s.write_all(&shop::kasa_request(p.on)).await.map_err(|e| e.to_string())?;
@@ -771,7 +775,7 @@ async fn kasa(p: &shop::Plug) -> Result<(), String> {
 
 /// One WiZ request over UDP. A datagram can get lost, so it's resent every second until the plug answers
 /// (setting the same state twice is harmless); the caller's 5 s timeout ends it.
-async fn wiz(p: &shop::Plug) -> Result<(), String> {
+async fn wiz(p: &shop::Plug) -> Result<String, String> {
     let s = tokio::net::UdpSocket::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
     s.connect(shop::wiz_addr(p)?).await.map_err(|e| e.to_string())?;
     let req = shop::wiz_request(p.on);
@@ -1550,9 +1554,12 @@ async fn link_sheet(app: AppHandle, id: String, url: Option<String>) -> Result<P
     Ok(projects_view(&app))
 }
 
+/// Switches the plug now. Ok: what it answered and how long that took, shown under the test button.
 #[tauri::command]
-async fn test_plug(app: AppHandle, plug: shop::Plug) -> Result<(), String> {
-    fire(&app.state::<Mon>().http, &plug).await
+async fn test_plug(app: AppHandle, plug: shop::Plug) -> Result<String, String> {
+    let t = std::time::Instant::now();
+    let answer = fire(&app.state::<Mon>().http, &plug).await?;
+    Ok(format!("answered in {} ms: {answer}", t.elapsed().as_millis()))
 }
 
 #[tauri::command]

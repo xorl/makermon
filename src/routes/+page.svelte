@@ -444,8 +444,14 @@
   }
   const hrs = (h: number) => `${(Math.round(h * 10) / 10).toFixed(1)} h`;
   const plugText = (p: Plug) => `when ${EVENTS[p.event]} → ${p.kind === 'url' ? p.host : `${PLUGS[p.kind]} ${p.host} ${p.on ? 'ON' : 'OFF'}`}${p.delay ? ` after ${p.delay}s` : ''}`;
-  async function testPlug(p: Plug) {
-    try { await invoke('test_plug', { plug: p }); msg = `plug ${p.host}: switched ${p.on ? 'on' : 'off'}`; } catch (e) { fail(e); }
+  // A plug test's result, shown under the plug it tested (the message bar is off screen down here).
+  let plugTest = $state<{ key: string; ok?: boolean; text: string } | null>(null);
+  async function testPlug(p: Plug, key: string) {
+    plugTest = { key, text: 'testing…' };
+    try {
+      const answer = await invoke<string>('test_plug', { plug: p });
+      plugTest = { key, ok: true, text: `${p.kind === 'url' ? 'sent' : `switched ${p.on ? 'on' : 'off'}`} · ${answer}` };
+    } catch (e) { plugTest = { key, ok: false, text: String(e) }; }
   }
   const jog = (axis: string, sign: number) => ctl({ action: 'jog', axis, dist: sign * step, feed }, `jog ${axis}${sign > 0 ? '+' : '-'}${step} F${feed}`);
   const temp = (bed: boolean, target: number) => ctl({ action: 'temp', bed, target }, `${bed ? 'bed' : 'nozzle'} → ${target}°`);
@@ -865,15 +871,16 @@
 
         <section class="panel">
           <h2>// smart plugs</h2>
-          <p class="dim">switch a Shelly / Tasmota plug when a job starts, ends or alarms: dust collector, air assist, enclosure fan, or cut power on an alarm. Plugs must be reachable on the LAN.</p>
+          <p class="dim">switch a Shelly / Tasmota / Kasa / WiZ plug when a job starts, ends or alarms: dust collector, air assist, enclosure fan, or cut power on an alarm. Plugs must be reachable on the LAN.</p>
           {#each shop.plugs as p, i}
             <div class="row">
               <span>{plugText(p)}</span>
               <span>
-                <button onclick={() => testPlug(p)}>[ test ]</button>
+                <button onclick={() => testPlug(p, `${d.id}:${i}`)}>[ test ]</button>
                 <button class="danger" onclick={() => saveShop(d.id, { plugs: shop.plugs.filter((_, j) => j !== i) })}>[ rm ]</button>
               </span>
             </div>
+            {@render plugResult(`${d.id}:${i}`)}
           {/each}
           <form class="plugform" onsubmit={async (e) => { e.preventDefault(); if (await saveShop(d.id, { plugs: [...shop.plugs, { ...newPlug, delay: Number(newPlug.delay) || 0 }] })) newPlug.host = ''; }}>
             <label>when <select bind:value={newPlug.event}>{#each Object.entries(EVENTS) as [v, l]}<option value={v}>{l}</option>{/each}</select></label>
@@ -883,8 +890,9 @@
               <label>turn <select bind:value={newPlug.on}><option value={true}>on</option><option value={false}>off</option></select></label>
             {/if}
             <label>after <input type="number" min="0" max="3600" bind:value={newPlug.delay} /> <span class="dim">s</span></label>
-            <div class="btns"><button type="button" onclick={() => testPlug(newPlug)}>[ test ]</button><button>[ + add rule ]</button></div>
+            <div class="btns"><button type="button" onclick={() => testPlug(newPlug, `${d.id}:new`)}>[ test ]</button><button>[ + add rule ]</button></div>
           </form>
+          {@render plugResult(`${d.id}:new`)}
         </section>
         </div>
 
@@ -1509,6 +1517,12 @@
   {/if}
 {/snippet}
 
+{#snippet plugResult(key: string)}
+  {#if plugTest?.key === key}
+    <p class={plugTest.ok === false ? 'err' : 'plugok'} role="status">&gt; {plugTest.text}</p>
+  {/if}
+{/snippet}
+
 {#snippet sheetSetup(p: Project)}
   <div class="sheet">
     {#if p.sheet}
@@ -1608,6 +1622,7 @@
   dd { margin: 0; overflow-wrap: anywhere; }
   .file { color: var(--accent); }
   .err { color: var(--err); font-size: .85rem; margin-top: .5rem; overflow-wrap: anywhere; white-space: pre-line; }
+  .plugok { color: var(--ok); font-size: .85rem; margin: .5rem 0 0; overflow-wrap: anywhere; }
   .empty { grid-column: 1 / -1; color: var(--dim); }
 
   .config { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 1rem; align-items: start; }

@@ -159,10 +159,11 @@ pub fn kasa_request(on: bool) -> Vec<u8> {
 }
 
 /// Checks the plug's reply (scrambled JSON, length prefix already removed): `err_code` 0 means it switched.
-pub fn kasa_reply(data: &[u8]) -> Result<(), String> {
+/// Returns the reply, unscrambled, for the test button.
+pub fn kasa_reply(data: &[u8]) -> Result<String, String> {
     let v: serde_json::Value = serde_json::from_slice(&kasa_xor(data, false)).map_err(|_| "Kasa plug sent an answer it couldn't read".to_string())?;
     match v.pointer("/system/set_relay_state/err_code").and_then(serde_json::Value::as_i64) {
-        Some(0) => Ok(()),
+        Some(0) => Ok(v.to_string()),
         Some(code) => Err(format!("Kasa plug refused (error {code})")),
         None => Err("Kasa plug didn't confirm the switch".into()),
     }
@@ -181,15 +182,26 @@ pub fn wiz_request(on: bool) -> String {
     format!(r#"{{"method":"setState","params":{{"state":{on}}}}}"#)
 }
 
-/// Checks the plug's reply: `{"method":"setState","result":{"success":true}}` means it switched.
-pub fn wiz_reply(data: &[u8]) -> Result<(), String> {
+/// Checks the plug's reply: `{"method":"setState","result":{"success":true}}` means it switched. Returns the
+/// reply for the test button.
+pub fn wiz_reply(data: &[u8]) -> Result<String, String> {
     let v: serde_json::Value = serde_json::from_slice(data).map_err(|_| "WiZ plug sent an answer it couldn't read".to_string())?;
     if let Some(e) = v.get("error") {
         return Err(format!("WiZ plug refused ({})", e.get("message").and_then(serde_json::Value::as_str).unwrap_or("error")));
     }
     match v.pointer("/result/success").and_then(serde_json::Value::as_bool) {
-        Some(true) => Ok(()),
+        Some(true) => Ok(v.to_string()),
         _ => Err("WiZ plug didn't confirm the switch".into()),
+    }
+}
+
+/// An HTTP plug's answer for the test button: the status, then the start of the body on one line.
+pub fn http_answer(status: &str, body: &str) -> String {
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match body.chars().count() {
+        0 => format!("HTTP {status}"),
+        n if n > 200 => format!("HTTP {status} · {}…", body.chars().take(200).collect::<String>()),
+        _ => format!("HTTP {status} · {body}"),
     }
 }
 
@@ -436,7 +448,7 @@ mod tests {
         assert_eq!(kasa_xor(&on[4..], false), body);
         assert!(kasa_xor(&kasa_request(false)[4..], false).ends_with(br#""state":0}}}"#));
         let reply = |json: &str| kasa_xor(json.as_bytes(), true);
-        assert!(kasa_reply(&reply(r#"{"system":{"set_relay_state":{"err_code":0}}}"#)).is_ok());
+        assert_eq!(kasa_reply(&reply(r#"{"system":{"set_relay_state":{"err_code":0}}}"#)).unwrap(), r#"{"system":{"set_relay_state":{"err_code":0}}}"#);
         assert!(kasa_reply(&reply(r#"{"system":{"set_relay_state":{"err_code":-1}}}"#)).is_err());
         assert!(kasa_reply(&reply(r#"{"system":{}}"#)).is_err());
         assert!(kasa_reply(b"not json").is_err());
@@ -450,10 +462,17 @@ mod tests {
         assert!(wiz_addr(&p(PlugKind::Wiz, "10.0.0.6:38899")).is_err());
         assert_eq!(wiz_request(true), r#"{"method":"setState","params":{"state":true}}"#);
         assert_eq!(wiz_request(false), r#"{"method":"setState","params":{"state":false}}"#);
-        assert!(wiz_reply(br#"{"method":"setState","env":"pro","result":{"success":true}}"#).is_ok());
+        assert_eq!(wiz_reply(br#"{"method":"setState","env":"pro","result":{"success":true}}"#).unwrap(), r#"{"env":"pro","method":"setState","result":{"success":true}}"#);
         assert!(wiz_reply(br#"{"method":"setState","env":"pro","error":{"code":-32600,"message":"Invalid Request"}}"#).is_err());
         assert!(wiz_reply(br#"{"method":"setState","result":{}}"#).is_err());
         assert!(wiz_reply(b"not json").is_err());
+
+        // The test button shows an HTTP plug's status and a short, one-line body.
+        assert_eq!(http_answer("200 OK", ""), "HTTP 200 OK");
+        assert_eq!(http_answer("200 OK", "{\"was_on\":false}\n"), r#"HTTP 200 OK · {"was_on":false}"#);
+        assert_eq!(http_answer("404 Not Found", "<html>\n  <b>no</b>\n</html>"), "HTTP 404 Not Found · <html> <b>no</b> </html>");
+        let long = http_answer("200 OK", &"é".repeat(300));
+        assert!(long.ends_with('…') && long.chars().count() == "HTTP 200 OK · ".chars().count() + 201);
 
         let mut s = Shop { tasks: vec![Task { name: "lube".into(), every: 10.0, last: 0.0 }], ..Default::default() };
         assert!(tick(&mut s, 9.9).is_empty());
